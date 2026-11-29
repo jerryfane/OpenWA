@@ -31,7 +31,16 @@ export const OMITTED_MEDIA = { mimetype: '', omitted: true } as const;
 export function buildMessageMetadata(
   message: Pick<
     IncomingMessage,
-    'media' | 'quotedMessage' | 'call' | 'buttons' | 'type' | 'location' | 'isForwarded' | 'forwardingScore'
+    | 'media'
+    | 'quotedMessage'
+    | 'call'
+    | 'buttons'
+    | 'type'
+    | 'location'
+    | 'isForwarded'
+    | 'forwardingScore'
+    | 'chatIdAlt'
+    | 'authorAlt'
   >,
   synthesizeOmittedMedia = false,
 ): Record<string, unknown> | undefined {
@@ -64,6 +73,12 @@ export function buildMessageMetadata(
   ) {
     metadata.forwardingScore = message.forwardingScore;
     metadata.isForwarded = true;
+  }
+  if (message.chatIdAlt) {
+    metadata.chatIdAlt = message.chatIdAlt;
+  }
+  if (message.authorAlt) {
+    metadata.authorAlt = message.authorAlt;
   }
   return Object.keys(metadata).length > 0 ? metadata : undefined;
 }

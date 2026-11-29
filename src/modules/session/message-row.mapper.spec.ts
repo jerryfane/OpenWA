@@ -68,6 +68,19 @@ describe('buildMessageMetadata', () => {
     expect(buildMessageMetadata(msg({ isForwarded: true, forwardingScore: 0 }))).toEqual({ isForwarded: true });
   });
 
+  it('stores chatIdAlt and authorAlt in metadata when present', () => {
+    expect(buildMessageMetadata(msg({ chatIdAlt: '999888777666@lid' }))).toEqual({
+      chatIdAlt: '999888777666@lid',
+    });
+    expect(buildMessageMetadata(msg({ authorAlt: '555444333222@lid' }))).toEqual({
+      authorAlt: '555444333222@lid',
+    });
+    expect(buildMessageMetadata(msg({ chatIdAlt: '999888777666@lid', authorAlt: '555444333222@lid' }))).toEqual({
+      chatIdAlt: '999888777666@lid',
+      authorAlt: '555444333222@lid',
+    });
+  });
+
   it('stores every present field together', () => {
     const built = buildMessageMetadata(
       msg({

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Surface `chatIdAlt` and `authorAlt` on `IncomingMessage`, `message.received` webhooks, and stored message row `metadata` on Baileys (live and history backfill) from `key.remoteJidAlt` and `key.participantAlt`, neutralized to `@c.us`/`@lid` when naming a person different from the primary id and omitted otherwise.
 - Surface `quotedMessage.fromMe` on `IncomingMessage`, `message.received` webhooks, and stored message row `metadata` across both Baileys (comparing `contextInfo.participant` against the session's own phone JID and LID) and whatsapp-web.js (from `quoted.fromMe` or the `true_`/`false_` serialized id prefix), omitting it when authorship cannot be determined.
 - Surface WhatsApp's forwarded flag (`isForwarded: true`) and positive forwarding score (`forwardingScore`) on `IncomingMessage`, `message.received` webhooks, and stored message row `metadata` across both Baileys (live and history backfill) and whatsapp-web.js (live, own-send, and history), omitting both fields when a message was not forwarded.
 

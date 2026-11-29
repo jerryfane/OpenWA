@@ -1,5 +1,5 @@
 import { DeliveryStatus, IncomingMessage, MessageType } from '../interfaces/whatsapp-engine.interface';
-import { chatKind, parseWaId } from '../identity/wa-id';
+import { chatKind, parseWaId, toNeutralJid } from '../identity/wa-id';
 
 /**
  * Content types that change or annotate another message and carry nothing of their own: a poll vote,
@@ -991,9 +991,13 @@ export interface BaileysIncomingFields {
   id: string;
   /** The chat JID (`key.remoteJid`): a contact, a `@g.us` group, `status@broadcast`, or a broadcast list. */
   remoteJid: string;
+  /** Alternate chat JID (`key.remoteJidAlt`), when WhatsApp includes the other dialect of a 1:1 peer. */
+  remoteJidAlt?: string;
   fromMe: boolean;
   /** Sender in a group, status or broadcast list (`key.participant`); `remoteJid` names the chat. */
   participant?: string;
+  /** Alternate sender JID (`key.participantAlt`) in a group, when WhatsApp includes the other dialect. */
+  participantAlt?: string;
   body: string;
   /** Result of `getContentType(msg.message)`. */
   contentType: string | undefined;
@@ -1058,6 +1062,40 @@ export function storedKeyInChat(
   return neutral(raw) === want || neutral(baileysChatJid(raw, key.participant, key.fromMe === true)) === want;
 }
 
+function isPersonWaId(jid: string): boolean {
+  const { kind, userPart } = parseWaId(jid);
+  return (kind === 'user' || kind === 'lid') && userPart.length > 0;
+}
+
+/**
+ * Resolve the alternate neutral person JID (`<phone>@c.us` or `<lid>@lid`, no `:device` suffix)
+ * from a Baileys `remoteJidAlt` / `participantAlt` key field. Uses `toNeutralJid` without LID->phone
+ * resolution so a LID alt is not collapsed back onto the phone primary. When `normalizeJid` already
+ * resolved a LID `rawPrimary` onto the phone that `rawAlt` carries, surfaces the LID from
+ * `rawPrimary` so neither side of WhatsApp's pair is lost.
+ */
+function resolveAltPersonJid(
+  emittedPrimary: string,
+  rawPrimary: string,
+  rawAlt: string | null | undefined,
+): string | undefined {
+  if (!rawAlt || !isPersonWaId(rawAlt)) {
+    return undefined;
+  }
+  const emittedNeutral = toNeutralJid(emittedPrimary);
+  const neutralAlt = toNeutralJid(rawAlt);
+  if (neutralAlt !== emittedPrimary && neutralAlt !== emittedNeutral) {
+    return neutralAlt;
+  }
+  if (isPersonWaId(rawPrimary)) {
+    const neutralPrimary = toNeutralJid(rawPrimary);
+    if (neutralPrimary !== emittedPrimary && neutralPrimary !== emittedNeutral) {
+      return neutralPrimary;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Build a neutral {@link IncomingMessage} from extracted Baileys fields. The chat is `remoteJid`
  * (Baileys reports the conversation directly), except that a received broadcast-list message is filed
@@ -1075,7 +1113,8 @@ export function buildIncomingMessageFromBaileys(
   const rawChatId = fields.remoteJid;
   const isGroup = rawChatId.endsWith('@g.us');
   const isStatusBroadcast = rawChatId === 'status@broadcast';
-  const chatId = normalizeJid(baileysChatJid(rawChatId, fields.participant, fields.fromMe));
+  const rawEffectiveChatId = baileysChatJid(rawChatId, fields.participant, fields.fromMe);
+  const chatId = normalizeJid(rawEffectiveChatId);
   const self = normalizeJid(fields.selfJid ?? '');
 
   const incoming: IncomingMessage = {
@@ -1094,6 +1133,13 @@ export function buildIncomingMessageFromBaileys(
     isStatusBroadcast,
   };
 
+  if (!isGroup && !isStatusBroadcast) {
+    const chatIdAlt = resolveAltPersonJid(chatId, rawEffectiveChatId, fields.remoteJidAlt);
+    if (chatIdAlt) {
+      incoming.chatIdAlt = chatIdAlt;
+    }
+  }
+
   // The sender behind a group message, the poster behind a status broadcast and the sender behind a
   // broadcast-list message all live in `participant` (exposed as `author`). Without the status arm,
   // buildIncomingStatus can only resolve the poster to the pseudo-JID itself and drops every Baileys
@@ -1101,6 +1147,10 @@ export function buildIncomingMessageFromBaileys(
   // (or names the account, for a list message it sent).
   if ((isGroup || rawChatId.endsWith('@broadcast')) && fields.participant) {
     incoming.author = normalizeJid(fields.participant);
+    const authorAlt = resolveAltPersonJid(incoming.author, fields.participant, fields.participantAlt);
+    if (authorAlt) {
+      incoming.authorAlt = authorAlt;
+    }
   }
 
   // The lid check uses the RAW sender (participant in a group, else the chat JID) before normalization.

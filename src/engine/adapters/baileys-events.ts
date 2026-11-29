@@ -1485,8 +1485,10 @@ export class BaileysEvents {
       {
         id: msg.key.id ?? '',
         remoteJid: msg.key.remoteJid!,
+        remoteJidAlt: msg.key.remoteJidAlt ?? undefined,
         fromMe: msg.key.fromMe === true,
         participant: msg.key.participant ?? undefined,
+        participantAlt: msg.key.participantAlt ?? undefined,
         body,
         contentType,
         isPtt: normalized.audioMessage?.ptt === true,
