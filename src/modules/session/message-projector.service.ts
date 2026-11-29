@@ -9,6 +9,7 @@ import { EngineRegistry } from '../../engine/engine-registry.service';
 import { KeyedMutationQueue } from '../../common/utils/keyed-mutation-queue';
 import { SessionLidResolver } from './session-lid-resolver.service';
 import { buildMessageMetadata, storableWaMessageId } from './message-row.mapper';
+import { type ForwardingMetadata, normalizeForwardingMetadata } from '../../engine/adapters/message-mapper';
 import { MessageMutationProjector } from './message-mutation-projector';
 import { persistHistoryMessages } from './message-history-projector';
 import { isTransientDbError, isUniqueViolation } from '../../common/utils/db-errors';
@@ -528,6 +529,44 @@ export class MessageProjector {
   }
 
   /**
+   * Merge engine-reported forwarding metadata onto an already-persisted outgoing row (typically
+   * saved by the REST forward writer before the own-send echo arrived). Runs on the message's
+   * mutation chain so it serializes with reactions/revokes and never clobbers unrelated metadata.
+   * Best-effort: a DB fault is logged and swallowed so `message.sent` dispatch still runs.
+   */
+  private mergeEchoForwardingMetadata(
+    sessionId: string,
+    waMessageId: string,
+    forwarding: ForwardingMetadata,
+  ): Promise<void> {
+    if (!waMessageId) return Promise.resolve();
+    return new Promise(resolve =>
+      this.enqueueMessageMutation(sessionId, waMessageId, async () => {
+        try {
+          const row = await this.messageRepository.findOne({ where: { sessionId, waMessageId } });
+          if (!row || row.type === 'revoked') return;
+          const existing = row.metadata ?? {};
+          const nextMetadata = { ...existing, ...forwarding };
+          if (
+            existing.isForwarded === nextMetadata.isForwarded &&
+            existing.forwardingScore === nextMetadata.forwardingScore
+          ) {
+            return;
+          }
+          await this.messageRepository.update({ sessionId, waMessageId }, { metadata: nextMetadata });
+        } catch (err) {
+          this.logger.warn(`Failed to merge forwarding metadata onto outgoing message ${waMessageId}`, {
+            sessionId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        } finally {
+          resolve();
+        }
+      }),
+    );
+  }
+
+  /**
    * Clear a revoked message's stored row, on the message's mutation chain so a reaction or edit queued
    * before it cannot write content back afterwards. Used by the engine's revoke event and by the REST
    * delete. Best-effort like every stored-message mutation: never rejects, and resolves once the write
@@ -735,6 +774,15 @@ export class MessageProjector {
       if (outcome.landed === 'stale') return;
       // The first attempt may have committed before its error: that row still takes what arrived.
       if (outcome.landed === 'dup' && outcome.retried) this.applyChangesMadeInFlight(id, outgoing.id);
+      if (outcome.landed === 'dup' && outgoing.id) {
+        // When the REST send writer (e.g. POST /forward) inserted the row first, it did not have
+        // the engine-reported forwarding metadata. Merge those fields onto the surviving row
+        // without clobbering existing metadata (media, reactions, buttons, etc.).
+        const forwarding = normalizeForwardingMetadata(outgoing);
+        if (forwarding.isForwarded || forwarding.forwardingScore !== undefined) {
+          await this.mergeEchoForwardingMetadata(id, outgoing.id, forwarding);
+        }
+      }
       if (outcome.landed === 'yes') {
         this.applyChangesMadeInFlight(id, outgoing.id);
         // Fire-and-forget, mirroring onMessage: plugin providers (search etc.) see phone-

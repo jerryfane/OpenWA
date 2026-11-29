@@ -13,6 +13,7 @@ import {
   BUTTON_TEXT_MAX_LENGTH,
   extractBaileysCommerce,
   extractBaileysContext,
+  extractBaileysHistoryContext,
   isBaileysCatalogShare,
   mapBaileysMessageType,
   mapBaileysStatus,
@@ -1393,5 +1394,101 @@ describe('buildIncomingMessageFromBaileys (chatIdAlt and authorAlt)', () => {
       toNeutral,
     );
     expect(nonPerson.authorAlt).toBeUndefined();
+  });
+
+  it('omits chatIdAlt on an outgoing broadcast list even when remoteJidAlt carries the sender LID', () => {
+    const outgoingList = buildIncomingMessageFromBaileys(
+      {
+        ...baseFields,
+        remoteJid: '15555555555@broadcast',
+        remoteJidAlt: '999888777666111@lid',
+        participant: '628000000000@s.whatsapp.net',
+        fromMe: true,
+      },
+      toNeutral,
+    );
+    expect(outgoingList.chatId).toBe('15555555555@broadcast');
+    expect(outgoingList.chatIdAlt).toBeUndefined();
+    expect('chatIdAlt' in outgoingList).toBe(false);
+
+    // Received broadcast-list messages are filed under the sender's individual chat, where
+    // remoteJidAlt is that sender's own alternate ID and stays valid.
+    const incomingList = buildIncomingMessageFromBaileys(
+      {
+        ...baseFields,
+        remoteJid: '15555555555@broadcast',
+        remoteJidAlt: '999888777666111@lid',
+        participant: '628111000111@s.whatsapp.net',
+        fromMe: false,
+      },
+      toNeutral,
+    );
+    expect(incomingList.chatId).toBe('628111000111@c.us');
+    expect(incomingList.chatIdAlt).toBe('999888777666111@lid');
+  });
+
+  it('rejects malformed person-domain JIDs in remoteJidAlt and participantAlt via isIndividualWid', () => {
+    for (const bad of ['not a person@lid', '123@lid', 'abc@s.whatsapp.net', '@c.us']) {
+      const dm = buildIncomingMessageFromBaileys({ ...baseFields, remoteJidAlt: bad }, toNeutral);
+      expect(dm.chatIdAlt).toBeUndefined();
+      expect('chatIdAlt' in dm).toBe(false);
+
+      const group = buildIncomingMessageFromBaileys(
+        {
+          ...baseFields,
+          remoteJid: '120363000000000000@g.us',
+          participant: '628222000222@s.whatsapp.net',
+          participantAlt: bad,
+        },
+        toNeutral,
+      );
+      expect(group.authorAlt).toBeUndefined();
+      expect('authorAlt' in group).toBe(false);
+    }
+  });
+});
+
+describe('extractBaileysHistoryContext', () => {
+  it('extracts forwarding and identity-aware quotes without scanning for discarded timers or styling', () => {
+    let expirationReads = 0;
+    const contextInfo = {
+      isForwarded: true,
+      forwardingScore: 3,
+      stanzaId: 'Q-HIST-1',
+      participant: '628000000000:4@s.whatsapp.net',
+      quotedMessage: { conversation: 'earlier text' },
+      mentionedJid: ['628111000111@s.whatsapp.net'],
+      get expiration() {
+        expirationReads += 1;
+        return 86400;
+      },
+    };
+    const content: BaileysContextContent = {
+      extendedTextMessage: {
+        contextInfo,
+        backgroundArgb: 0xff112233,
+        font: 2,
+      },
+    };
+
+    const result = extractBaileysHistoryContext(content, {
+      jid: '628000000000@c.us',
+      lid: '999888777666@lid',
+    });
+
+    expect(result).toEqual({
+      isForwarded: true,
+      forwardingScore: 3,
+      quotedMessage: {
+        id: 'Q-HIST-1',
+        body: 'earlier text',
+        fromMe: true,
+      },
+    });
+    expect(expirationReads).toBe(0);
+    expect('ephemeralDuration' in result).toBe(false);
+    expect('mentionedJids' in result).toBe(false);
+    expect('backgroundArgb' in result).toBe(false);
+    expect('font' in result).toBe(false);
   });
 });

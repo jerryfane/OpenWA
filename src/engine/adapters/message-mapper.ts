@@ -2,6 +2,30 @@ import { EditedMessage, IncomingMessage, MessageContact, MessageType } from '../
 import type { SerializedWid } from '../types/whatsapp-web-js.types';
 import { chatKind } from '../identity/wa-id';
 
+export interface ForwardingMetadata {
+  isForwarded?: true;
+  forwardingScore?: number;
+}
+
+/**
+ * Normalize WhatsApp forwarding metadata across engines and row persistence: a finite positive
+ * `forwardingScore` implies `isForwarded: true`, and `isForwarded: false` (or absent/non-positive
+ * score) is omitted.
+ */
+export function normalizeForwardingMetadata(
+  input: { isForwarded?: boolean | null; forwardingScore?: number | null } | null | undefined,
+): ForwardingMetadata {
+  const forwardingScore =
+    typeof input?.forwardingScore === 'number' && Number.isFinite(input.forwardingScore) && input.forwardingScore > 0
+      ? input.forwardingScore
+      : undefined;
+  const isForwarded = input?.isForwarded === true || forwardingScore !== undefined ? true : undefined;
+  return {
+    ...(isForwarded ? { isForwarded: true as const } : {}),
+    ...(forwardingScore !== undefined ? { forwardingScore } : {}),
+  };
+}
+
 /**
  * Map a whatsapp-web.js `MessageTypes` token to the engine-neutral {@link MessageType}, so no
  * consumer outside the adapter sees wwebjs-specific type strings. Notably `chat` -> `text` (aligning
@@ -180,13 +204,7 @@ export function buildIncomingMessageBase(msg: RawMessageFields): IncomingMessage
     };
   }
 
-  if (msg.isForwarded === true) {
-    incoming.isForwarded = true;
-  }
-  if (typeof msg.forwardingScore === 'number' && Number.isFinite(msg.forwardingScore) && msg.forwardingScore > 0) {
-    incoming.forwardingScore = msg.forwardingScore;
-    incoming.isForwarded = true;
-  }
+  Object.assign(incoming, normalizeForwardingMetadata(msg));
 
   return incoming;
 }

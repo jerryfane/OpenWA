@@ -1,4 +1,5 @@
 import type { IncomingMessage } from '../../engine/interfaces/whatsapp-engine.interface';
+import { normalizeForwardingMetadata } from '../../engine/adapters/message-mapper';
 
 /**
  * Message types whose rows must show a media placeholder even when the payload carried none.
@@ -63,17 +64,7 @@ export function buildMessageMetadata(
   if (message.buttons?.length) {
     metadata.buttons = message.buttons;
   }
-  if (message.isForwarded === true) {
-    metadata.isForwarded = true;
-  }
-  if (
-    typeof message.forwardingScore === 'number' &&
-    Number.isFinite(message.forwardingScore) &&
-    message.forwardingScore > 0
-  ) {
-    metadata.forwardingScore = message.forwardingScore;
-    metadata.isForwarded = true;
-  }
+  Object.assign(metadata, normalizeForwardingMetadata(message));
   if (message.chatIdAlt) {
     metadata.chatIdAlt = message.chatIdAlt;
   }
