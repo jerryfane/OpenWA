@@ -8,6 +8,7 @@ import {
   extractBaileysButtonReply,
   extractBaileysButtons,
   extractBaileysCommerce,
+  extractBaileysContext,
   extractBaileysLocation,
   isBaileysCatalogShare,
 } from './baileys-message-mapper';
@@ -255,6 +256,7 @@ export class BaileysHistory {
       return null;
     }
     const body = extractBaileysBody(content);
+    const context = extractBaileysContext(content);
     const commerce = extractBaileysCommerce(content, contentType);
     const button = extractBaileysButtonReply(content, contentType);
     const buttons = extractBaileysButtons(content, contentType);
@@ -281,6 +283,8 @@ export class BaileysHistory {
         // session-store cache share (`msg.ephemeralDuration` primary, `contextInfo.expiration` fallback),
         // so the history sink can apply the STORE_EPHEMERAL_MESSAGES opt-out symmetrically with onMessage.
         ephemeralDuration: this.host.extractEphemeralDuration(msg),
+        isForwarded: context.isForwarded,
+        forwardingScore: context.forwardingScore,
       },
       jid => this.host.toNeutralJid(jid),
     );

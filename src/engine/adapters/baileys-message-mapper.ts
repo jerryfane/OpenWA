@@ -799,6 +799,8 @@ interface BaileysContextCarrier {
     quotedMessage?: unknown;
     expiration?: number | null;
     mentionedJid?: string[] | null;
+    isForwarded?: boolean | null;
+    forwardingScore?: number | null;
   } | null;
 }
 
@@ -835,6 +837,10 @@ export interface BaileysMessageContext {
   backgroundArgb?: number;
   /** Styling of an extended-text (status) message: proto `font` (WhatsApp font index). */
   font?: number;
+  /** True when WhatsApp marked the message as forwarded (`contextInfo.isForwarded` or `forwardingScore > 0`). */
+  isForwarded?: boolean;
+  /** WhatsApp's forwarding score when positive (`contextInfo.forwardingScore > 0`). */
+  forwardingScore?: number;
 }
 
 /**
@@ -862,6 +868,20 @@ export function extractBaileysContext(content: BaileysContextContent): BaileysMe
   // surface it so the store/viewer can render the story the way it was posted.
   const extText = content.extendedTextMessage;
   const contextInfo = subForContext?.contextInfo;
+  // Fallback across all content nodes so forwarded contact cards / live locations / products etc.
+  // also surface their forwarding metadata, mirroring the expiration fallback below.
+  const forwardInfo =
+    contextInfo ??
+    Object.values(content)
+      .map(node => (node as BaileysContextCarrier | null | undefined)?.contextInfo)
+      .find((ci): ci is NonNullable<BaileysContextCarrier['contextInfo']> => ci != null);
+  const forwardingScore =
+    typeof forwardInfo?.forwardingScore === 'number' &&
+    Number.isFinite(forwardInfo.forwardingScore) &&
+    forwardInfo.forwardingScore > 0
+      ? forwardInfo.forwardingScore
+      : undefined;
+  const isForwarded = forwardInfo?.isForwarded === true || forwardingScore !== undefined ? true : undefined;
   // WhatsApp stamps the timer on every message in a disappearing chat, a product, poll, contact card, live
   // location, order or event included, so any content node answers when the carriers above have none.
   const expiration =
@@ -875,6 +895,8 @@ export function extractBaileysContext(content: BaileysContextContent): BaileysMe
     mentionedJids: contextInfo?.mentionedJid ?? undefined,
     backgroundArgb: typeof extText?.backgroundArgb === 'number' ? extText.backgroundArgb : undefined,
     font: typeof extText?.font === 'number' ? extText.font : undefined,
+    isForwarded,
+    forwardingScore,
   };
 
   if (contextInfo?.quotedMessage && contextInfo.stanzaId) {
@@ -956,6 +978,10 @@ export interface BaileysIncomingFields {
   backgroundArgb?: number;
   /** Styling of an extended-text (status) message: proto `font` (WhatsApp font index). */
   font?: number;
+  /** True when WhatsApp marked the message as forwarded (`contextInfo.isForwarded` or `forwardingScore > 0`). */
+  isForwarded?: boolean;
+  /** WhatsApp's forwarding score when positive (`contextInfo.forwardingScore > 0`). */
+  forwardingScore?: number;
 }
 
 /**
@@ -1089,6 +1115,18 @@ export function buildIncomingMessageFromBaileys(
   // (message-mapper.ts:90), consumed by command targeting and the `mentions` webhook filter.
   if (fields.mentionedJids && fields.mentionedJids.length > 0) {
     incoming.mentionedIds = fields.mentionedJids.map(normalizeJid);
+  }
+
+  if (fields.isForwarded === true) {
+    incoming.isForwarded = true;
+  }
+  if (
+    typeof fields.forwardingScore === 'number' &&
+    Number.isFinite(fields.forwardingScore) &&
+    fields.forwardingScore > 0
+  ) {
+    incoming.forwardingScore = fields.forwardingScore;
+    incoming.isForwarded = true;
   }
 
   return incoming;

@@ -1502,6 +1502,8 @@ export class BaileysEvents {
         mentionedJids: context.mentionedJids,
         backgroundArgb: context.backgroundArgb,
         font: context.font,
+        isForwarded: context.isForwarded,
+        forwardingScore: context.forwardingScore,
       },
       jid => this.host.toNeutralJid(jid),
     );

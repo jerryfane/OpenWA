@@ -93,6 +93,10 @@ export interface RawMessageFields {
   description?: string;
   /** The catalog owner's JID, on a shared product card. */
   businessOwnerJid?: string;
+  /** True when WhatsApp marked the message as forwarded from another chat. */
+  isForwarded?: boolean;
+  /** WhatsApp's forwarding score (0 when not forwarded; ≥ 4 = "forwarded many times"). */
+  forwardingScore?: number;
 }
 
 /**
@@ -174,6 +178,14 @@ export function buildIncomingMessageBase(msg: RawMessageFields): IncomingMessage
       address: msg.location.address || undefined,
       url: msg.location.url || undefined,
     };
+  }
+
+  if (msg.isForwarded === true) {
+    incoming.isForwarded = true;
+  }
+  if (typeof msg.forwardingScore === 'number' && Number.isFinite(msg.forwardingScore) && msg.forwardingScore > 0) {
+    incoming.forwardingScore = msg.forwardingScore;
+    incoming.isForwarded = true;
   }
 
   return incoming;

@@ -282,6 +282,44 @@ describe('extractBaileysContext (quoted body shares the live body extractor)', (
       }).quotedMessage,
     ).toEqual({ id: 'wamid.prompt', body: 'Pick one' });
   });
+
+  it('extracts isForwarded and forwardingScore from a forwarded voice note (audioMessage)', () => {
+    const ctx = extractBaileysContext({
+      audioMessage: {
+        contextInfo: { isForwarded: true, forwardingScore: 5 },
+      },
+    });
+    expect(ctx.isForwarded).toBe(true);
+    expect(ctx.forwardingScore).toBe(5);
+  });
+
+  it('sets isForwarded without forwardingScore when score is 0 or absent', () => {
+    const ctx = extractBaileysContext({
+      extendedTextMessage: {
+        contextInfo: { isForwarded: true, forwardingScore: 0 },
+      },
+    });
+    expect(ctx.isForwarded).toBe(true);
+    expect(ctx.forwardingScore).toBeUndefined();
+  });
+
+  it('omits forwarding fields when not forwarded', () => {
+    const ctx = extractBaileysContext({
+      audioMessage: {
+        contextInfo: { isForwarded: false, forwardingScore: 0 },
+      },
+    });
+    expect(ctx.isForwarded).toBeUndefined();
+    expect(ctx.forwardingScore).toBeUndefined();
+  });
+
+  it('extracts forwarding metadata from fallback content carriers like contactMessage', () => {
+    const ctx = extractBaileysContext({
+      contactMessage: { contextInfo: { isForwarded: true, forwardingScore: 1 } },
+    } as BaileysContextContent);
+    expect(ctx.isForwarded).toBe(true);
+    expect(ctx.forwardingScore).toBe(1);
+  });
 });
 
 describe('buildIncomingMessageFromBaileys', () => {
@@ -540,6 +578,34 @@ describe('buildIncomingMessageFromBaileys', () => {
       { id: 'yes', text: 'Sim' },
       { id: 'no', text: 'Não' },
     ]);
+  });
+
+  it('maps a forwarded voice note (ptt audio) with isForwarded and forwardingScore', () => {
+    const r = buildIncomingMessageFromBaileys({
+      ...base,
+      contentType: 'audioMessage',
+      isPtt: true,
+      body: '',
+      isForwarded: true,
+      forwardingScore: 4,
+    });
+    expect(r.type).toBe('voice');
+    expect(r.isForwarded).toBe(true);
+    expect(r.forwardingScore).toBe(4);
+  });
+
+  it('omits isForwarded and forwardingScore when not forwarded (never emits isForwarded: false)', () => {
+    const plain = buildIncomingMessageFromBaileys(base);
+    expect('isForwarded' in plain).toBe(false);
+    expect('forwardingScore' in plain).toBe(false);
+
+    const explicitFalse = buildIncomingMessageFromBaileys({
+      ...base,
+      isForwarded: false,
+      forwardingScore: 0,
+    });
+    expect('isForwarded' in explicitFalse).toBe(false);
+    expect('forwardingScore' in explicitFalse).toBe(false);
   });
 });
 

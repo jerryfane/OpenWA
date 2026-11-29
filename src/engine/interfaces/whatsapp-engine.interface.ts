@@ -207,6 +207,16 @@ export interface IncomingMessage {
     address?: string;
     url?: string;
   };
+  /**
+   * True when WhatsApp marked the message as forwarded from another chat. Absent when the message
+   * was not forwarded (never emitted as `false`). Populated by both engines.
+   */
+  isForwarded?: boolean;
+  /**
+   * WhatsApp's forwarding score when positive (≥ 4 is shown as "forwarded many times" in clients).
+   * Absent when 0 or not forwarded. Populated by both engines.
+   */
+  forwardingScore?: number;
 }
 
 /**
