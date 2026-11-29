@@ -20,6 +20,15 @@ describe('buildMessageMetadata', () => {
     expect(buildMessageMetadata(msg({ quotedMessage } as Partial<IncomingMessage>))).toEqual({ quotedMessage });
   });
 
+  it('preserves quotedMessage.fromMe in stored metadata when present', () => {
+    expect(buildMessageMetadata(msg({ quotedMessage: { id: 'q1', body: 'mine', fromMe: true } }))).toEqual({
+      quotedMessage: { id: 'q1', body: 'mine', fromMe: true },
+    });
+    expect(buildMessageMetadata(msg({ quotedMessage: { id: 'q2', body: 'theirs', fromMe: false } }))).toEqual({
+      quotedMessage: { id: 'q2', body: 'theirs', fromMe: false },
+    });
+  });
+
   it('stores call metadata', () => {
     const call = { video: false, missed: false };
 

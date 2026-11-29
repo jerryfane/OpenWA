@@ -1469,7 +1469,10 @@ export class BaileysEvents {
     );
     // The quote, the disappearing-messages timer, the mentions and the status styling all come from
     // one region of the content — see BaileysMessageContext.
-    const context = extractBaileysContext(normalized);
+    const context = extractBaileysContext(normalized, {
+      jid: this.host.normalizedSelfJid(),
+      lid: this.host.getSocketOrNull()?.user?.lid,
+    });
     // Commerce ids (order token, product id): the generic path sees an empty body and drops them,
     // and they are the only handle a caller has on the order or the product.
     const commerce = extractBaileysCommerce(normalized, contentType);

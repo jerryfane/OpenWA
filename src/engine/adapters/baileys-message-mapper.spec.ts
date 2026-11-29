@@ -283,6 +283,71 @@ describe('extractBaileysContext (quoted body shares the live body extractor)', (
     ).toEqual({ id: 'wamid.prompt', body: 'Pick one' });
   });
 
+  describe('quotedMessage.fromMe', () => {
+    const selfIds = { jid: '628111000111@s.whatsapp.net', lid: '999888777666@lid' };
+    const quoteWithParticipant = (participant?: string, ids: { jid?: string; lid?: string } = selfIds) =>
+      extractBaileysContext(
+        {
+          extendedTextMessage: {
+            contextInfo: {
+              stanzaId: 'wamid.q1',
+              participant,
+              quotedMessage: { conversation: 'hi' },
+            },
+          },
+        },
+        ids,
+      ).quotedMessage;
+
+    it('sets fromMe true when participant matches own phone JID', () => {
+      expect(quoteWithParticipant('628111000111@s.whatsapp.net')).toEqual({
+        id: 'wamid.q1',
+        body: 'hi',
+        fromMe: true,
+      });
+    });
+
+    it('sets fromMe true when participant matches own LID', () => {
+      expect(quoteWithParticipant('999888777666@lid')).toEqual({
+        id: 'wamid.q1',
+        body: 'hi',
+        fromMe: true,
+      });
+    });
+
+    it('matches across multi-device suffixes on both phone JID and LID', () => {
+      expect(
+        quoteWithParticipant('628111000111:12@s.whatsapp.net', {
+          jid: '628111000111:0@s.whatsapp.net',
+          lid: '999888777666:4@lid',
+        })?.fromMe,
+      ).toBe(true);
+      expect(
+        quoteWithParticipant('999888777666:9@lid', {
+          jid: '628111000111:0@s.whatsapp.net',
+          lid: '999888777666:4@lid',
+        })?.fromMe,
+      ).toBe(true);
+    });
+
+    it('sets fromMe false when participant is someone else (phone or LID)', () => {
+      expect(quoteWithParticipant('628999999999@s.whatsapp.net')?.fromMe).toBe(false);
+      expect(quoteWithParticipant('111222333444@lid')?.fromMe).toBe(false);
+    });
+
+    it('omits fromMe when participant is absent', () => {
+      const q = quoteWithParticipant(undefined);
+      expect(q).toEqual({ id: 'wamid.q1', body: 'hi' });
+      expect('fromMe' in q!).toBe(false);
+    });
+
+    it('omits fromMe when own LID is unknown and participant is a LID', () => {
+      const q = quoteWithParticipant('111222333444@lid', { jid: '628111000111@s.whatsapp.net' });
+      expect(q).toEqual({ id: 'wamid.q1', body: 'hi' });
+      expect('fromMe' in q!).toBe(false);
+    });
+  });
+
   it('extracts isForwarded and forwardingScore from a forwarded voice note (audioMessage)', () => {
     const ctx = extractBaileysContext({
       audioMessage: {

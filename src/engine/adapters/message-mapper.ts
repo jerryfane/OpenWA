@@ -262,3 +262,34 @@ export function mapContactFields(contact: RawContactFields, full = false): Messa
   if (contact.labels && contact.labels.length > 0) out.labels = contact.labels;
   return out;
 }
+
+/**
+ * Subset of a whatsapp-web.js `Message` returned by `msg.getQuotedMessage()`.
+ */
+export interface RawQuotedMessageFields {
+  id: SerializedWid;
+  body: string;
+  fromMe?: boolean;
+}
+
+/**
+ * Map a whatsapp-web.js quoted message into the engine-neutral `IncomingMessage['quotedMessage']`.
+ * Uses `quoted.fromMe` when it is a boolean; otherwise falls back to the serialized id prefix
+ * (`true_` / `false_`). Leaves `fromMe` omitted when neither determines authorship.
+ */
+export function mapWwebjsQuotedMessage(quoted: RawQuotedMessageFields): NonNullable<IncomingMessage['quotedMessage']> {
+  const id = quoted.id._serialized ?? quoted.id.$1 ?? '';
+  let fromMe: boolean | undefined;
+  if (typeof quoted.fromMe === 'boolean') {
+    fromMe = quoted.fromMe;
+  } else if (id.startsWith('true_')) {
+    fromMe = true;
+  } else if (id.startsWith('false_')) {
+    fromMe = false;
+  }
+  return {
+    id,
+    body: quoted.body,
+    ...(fromMe !== undefined ? { fromMe } : {}),
+  };
+}

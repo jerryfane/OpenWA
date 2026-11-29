@@ -2,6 +2,7 @@ import {
   buildIncomingMessageBase,
   mapContactFields,
   mapWwebjsMessageType,
+  mapWwebjsQuotedMessage,
   RawContactFields,
   RawMessageFields,
 } from './message-mapper';
@@ -315,5 +316,37 @@ describe('mapContactFields', () => {
     it('omits name/pushName when absent and never includes extended fields', () => {
       expect(mapContactFields({ number: '584145200715', isBusiness: true })).toEqual({});
     });
+  });
+});
+
+describe('mapWwebjsQuotedMessage', () => {
+  it('uses quoted.fromMe directly when present', () => {
+    expect(mapWwebjsQuotedMessage({ id: { _serialized: 'false_123@c.us_ABC' }, body: 'mine', fromMe: true })).toEqual({
+      id: 'false_123@c.us_ABC',
+      body: 'mine',
+      fromMe: true,
+    });
+    expect(mapWwebjsQuotedMessage({ id: { _serialized: 'true_123@c.us_DEF' }, body: 'theirs', fromMe: false })).toEqual(
+      { id: 'true_123@c.us_DEF', body: 'theirs', fromMe: false },
+    );
+  });
+
+  it('derives fromMe from serialized id prefix true_ / false_ when fromMe is absent', () => {
+    expect(mapWwebjsQuotedMessage({ id: { _serialized: 'true_123@c.us_ABC' }, body: 'mine' })).toEqual({
+      id: 'true_123@c.us_ABC',
+      body: 'mine',
+      fromMe: true,
+    });
+    expect(mapWwebjsQuotedMessage({ id: { _serialized: 'false_123@c.us_DEF' }, body: 'theirs' })).toEqual({
+      id: 'false_123@c.us_DEF',
+      body: 'theirs',
+      fromMe: false,
+    });
+  });
+
+  it('omits fromMe when neither fromMe nor serialized id prefix determines authorship', () => {
+    const q = mapWwebjsQuotedMessage({ id: { _serialized: 'Q1' }, body: 'unknown' });
+    expect(q).toEqual({ id: 'Q1', body: 'unknown' });
+    expect('fromMe' in q).toBe(false);
   });
 });

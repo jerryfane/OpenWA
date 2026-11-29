@@ -199,6 +199,11 @@ export interface IncomingMessage {
   quotedMessage?: {
     id: string;
     body: string;
+    /**
+     * True when the quoted message was sent by this session's own account, false when known to be
+     * someone else's, and omitted when authorship cannot be determined.
+     */
+    fromMe?: boolean;
   };
   location?: {
     latitude: number;

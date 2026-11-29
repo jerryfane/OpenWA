@@ -6,7 +6,12 @@ import {
   type EditedMessage,
 } from '../interfaces/whatsapp-engine.interface';
 import { type SerializedWid } from '../types/whatsapp-web-js.types';
-import { buildEditedMessage, buildIncomingMessageBase, mapContactFields } from './message-mapper';
+import {
+  buildEditedMessage,
+  buildIncomingMessageBase,
+  mapContactFields,
+  mapWwebjsQuotedMessage,
+} from './message-mapper';
 import { extractWwebjsCall, wwebjsAckToDeliveryStatus } from './wwebjs-messaging';
 import { type WwebjsEngineHost } from './wwebjs-host';
 
@@ -56,10 +61,7 @@ export function registerWwebjsMessageEvents(client: Client, host: WwebjsEngineHo
       if (msg.hasQuotedMsg) {
         try {
           const quoted = await msg.getQuotedMessage();
-          incomingMessage.quotedMessage = {
-            id: quoted.id._serialized,
-            body: quoted.body,
-          };
+          incomingMessage.quotedMessage = mapWwebjsQuotedMessage(quoted);
         } catch (error) {
           host.logger.error('Error getting quoted message', String(error));
         }
