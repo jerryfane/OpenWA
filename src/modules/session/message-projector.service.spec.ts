@@ -1298,5 +1298,57 @@ describe('MessageProjector (inbound projection)', () => {
       expect(webhookService.dispatch).toHaveBeenCalledWith(SESSION_ID, 'message.sent', sent);
       expect(eventsGateway.emitMessageSent).toHaveBeenCalledWith(SESSION_ID, sent);
     });
+
+    it('merges engine-reported forwarding metadata onto an already-persisted REST row when the echo hits a unique violation', async () => {
+      const engine = makeEngine();
+      engines.set(SESSION_ID, engine);
+      const uniqueErr = Object.assign(new Error('UNIQUE constraint failed'), { code: 'SQLITE_CONSTRAINT_UNIQUE' });
+      messageRepository.insert.mockRejectedValueOnce(uniqueErr);
+      messageRepository.findOne.mockResolvedValueOnce({
+        sessionId: SESSION_ID,
+        waMessageId: 'wamid.fwd1',
+        type: 'forward',
+        metadata: { existingKey: 'keep' },
+      });
+
+      const echoed = makeIncoming({
+        id: 'wamid.fwd1',
+        fromMe: true,
+        isForwarded: true,
+        forwardingScore: 5,
+      });
+      projector.handleOwnSendEcho(SESSION_ID, engine, echoed);
+      await new Promise(resolve => setImmediate(resolve));
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(messageRepository.update).toHaveBeenCalledWith(
+        { sessionId: SESSION_ID, waMessageId: 'wamid.fwd1' },
+        { metadata: { existingKey: 'keep', isForwarded: true, forwardingScore: 5 } },
+      );
+      expect(webhookService.dispatch).toHaveBeenCalledWith(SESSION_ID, 'message.sent', echoed);
+    });
+
+    it('does not overwrite a revoked row when merging echo forwarding metadata', async () => {
+      const engine = makeEngine();
+      engines.set(SESSION_ID, engine);
+      const uniqueErr = Object.assign(new Error('UNIQUE constraint failed'), { code: 'SQLITE_CONSTRAINT_UNIQUE' });
+      messageRepository.insert.mockRejectedValueOnce(uniqueErr);
+      messageRepository.findOne.mockResolvedValueOnce({
+        sessionId: SESSION_ID,
+        waMessageId: 'wamid.fwd2',
+        type: 'revoked',
+        metadata: null,
+      });
+
+      projector.handleOwnSendEcho(
+        SESSION_ID,
+        engine,
+        makeIncoming({ id: 'wamid.fwd2', fromMe: true, isForwarded: true, forwardingScore: 1 }),
+      );
+      await new Promise(resolve => setImmediate(resolve));
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(messageRepository.update).not.toHaveBeenCalled();
+    });
   });
 });

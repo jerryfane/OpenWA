@@ -1,5 +1,6 @@
 import { DeliveryStatus, IncomingMessage, MessageType } from '../interfaces/whatsapp-engine.interface';
-import { chatKind, parseWaId, toNeutralJid } from '../identity/wa-id';
+import { chatKind, isIndividualWid, parseWaId, toNeutralJid } from '../identity/wa-id';
+import { type ForwardingMetadata, normalizeForwardingMetadata } from './message-mapper';
 
 /**
  * Content types that change or annotate another message and carry nothing of their own: a poll vote,
@@ -886,14 +887,7 @@ function resolveQuotedFromMe(
   return undefined;
 }
 
-/**
- * Extract the quoted message, the disappearing-messages timer, the mention list and the extended-text
- * styling from an inbound message's content. Pass the NORMALIZED content: a live disappearing message
- * arrives wrapped in `ephemeralMessage` (also viewOnce / documentWithCaption), whose inner content
- * carries the `contextInfo`. The raw wrapper exposes none at top level, so both the quote and the
- * timer (`contextInfo.expiration`) would be missed if the raw content were passed here.
- */
-export function extractBaileysContext(content: BaileysContextContent, selfIds?: BaileysSelfIds): BaileysMessageContext {
+function findPrimaryContextInfo(content: BaileysContextContent): BaileysContextCarrier['contextInfo'] | undefined {
   const subForContext =
     content.extendedTextMessage ??
     content.imageMessage ??
@@ -907,24 +901,76 @@ export function extractBaileysContext(content: BaileysContextContent, selfIds?: 
     content.templateButtonReplyMessage ??
     content.listResponseMessage ??
     content.interactiveResponseMessage;
-  // A text status's styling rides on the extended-text content (proto backgroundArgb/font) —
-  // surface it so the store/viewer can render the story the way it was posted.
-  const extText = content.extendedTextMessage;
-  const contextInfo = subForContext?.contextInfo;
-  // Fallback across all content nodes so forwarded contact cards / live locations / products etc.
-  // also surface their forwarding metadata, mirroring the expiration fallback below.
+  return subForContext?.contextInfo;
+}
+
+/**
+ * Extract normalized forwarding metadata from normalized Baileys content. Falls back across all
+ * content nodes so forwarded contact cards / live locations / products etc. also surface their
+ * forwarding metadata.
+ */
+export function extractBaileysForwarding(
+  content: BaileysContextContent,
+  contextInfo: BaileysContextCarrier['contextInfo'] | undefined = findPrimaryContextInfo(content),
+): ForwardingMetadata {
   const forwardInfo =
     contextInfo ??
     Object.values(content)
       .map(node => (node as BaileysContextCarrier | null | undefined)?.contextInfo)
       .find((ci): ci is NonNullable<BaileysContextCarrier['contextInfo']> => ci != null);
-  const forwardingScore =
-    typeof forwardInfo?.forwardingScore === 'number' &&
-    Number.isFinite(forwardInfo.forwardingScore) &&
-    forwardInfo.forwardingScore > 0
-      ? forwardInfo.forwardingScore
-      : undefined;
-  const isForwarded = forwardInfo?.isForwarded === true || forwardingScore !== undefined ? true : undefined;
+  return normalizeForwardingMetadata(forwardInfo);
+}
+
+function extractBaileysQuotedMessage(
+  contextInfo: BaileysContextCarrier['contextInfo'] | undefined,
+  selfIds?: BaileysSelfIds,
+): IncomingMessage['quotedMessage'] | undefined {
+  if (!contextInfo?.quotedMessage || !contextInfo.stanzaId) {
+    return undefined;
+  }
+  // The quote's body comes from the SAME extractor as the live message, so a quoted contact card,
+  // poll or interactive shape carries its text instead of an empty string — matching wwjs, whose
+  // quote is a full Message and therefore shows the same body it would show unquoted.
+  const qm = contextInfo.quotedMessage as BaileysBodyContent;
+  const fromMe = resolveQuotedFromMe(contextInfo.participant, selfIds);
+  return {
+    id: contextInfo.stanzaId,
+    body: extractBaileysBody(qm),
+    ...(fromMe !== undefined ? { fromMe } : {}),
+  };
+}
+
+/**
+ * Focused context extractor for bulk history backfill: extracts only forwarding metadata and the
+ * identity-aware quoted message, skipping the disappearing-messages timer scan (which history
+ * obtains separately via `extractEphemeralDuration`), mention list, and status styling.
+ */
+export function extractBaileysHistoryContext(
+  content: BaileysContextContent,
+  selfIds?: BaileysSelfIds,
+): Pick<BaileysMessageContext, 'quotedMessage' | 'isForwarded' | 'forwardingScore'> {
+  const contextInfo = findPrimaryContextInfo(content);
+  const forwarding = extractBaileysForwarding(content, contextInfo);
+  const quotedMessage = extractBaileysQuotedMessage(contextInfo, selfIds);
+  return {
+    ...forwarding,
+    ...(quotedMessage ? { quotedMessage } : {}),
+  };
+}
+
+/**
+ * Extract the quoted message, the disappearing-messages timer, the mention list and the extended-text
+ * styling from an inbound message's content. Pass the NORMALIZED content: a live disappearing message
+ * arrives wrapped in `ephemeralMessage` (also viewOnce / documentWithCaption), whose inner content
+ * carries the `contextInfo`. The raw wrapper exposes none at top level, so both the quote and the
+ * timer (`contextInfo.expiration`) would be missed if the raw content were passed here.
+ */
+export function extractBaileysContext(content: BaileysContextContent, selfIds?: BaileysSelfIds): BaileysMessageContext {
+  // A text status's styling rides on the extended-text content (proto backgroundArgb/font) —
+  // surface it so the store/viewer can render the story the way it was posted.
+  const extText = content.extendedTextMessage;
+  const contextInfo = findPrimaryContextInfo(content);
+  const forwarding = extractBaileysForwarding(content, contextInfo);
   // WhatsApp stamps the timer on every message in a disappearing chat, a product, poll, contact card, live
   // location, order or event included, so any content node answers when the carriers above have none.
   const expiration =
@@ -938,21 +984,13 @@ export function extractBaileysContext(content: BaileysContextContent, selfIds?: 
     mentionedJids: contextInfo?.mentionedJid ?? undefined,
     backgroundArgb: typeof extText?.backgroundArgb === 'number' ? extText.backgroundArgb : undefined,
     font: typeof extText?.font === 'number' ? extText.font : undefined,
-    isForwarded,
-    forwardingScore,
+    isForwarded: forwarding.isForwarded,
+    forwardingScore: forwarding.forwardingScore,
   };
 
-  if (contextInfo?.quotedMessage && contextInfo.stanzaId) {
-    // The quote's body comes from the SAME extractor as the live message, so a quoted contact card,
-    // poll or interactive shape carries its text instead of an empty string — matching wwjs, whose
-    // quote is a full Message and therefore shows the same body it would show unquoted.
-    const qm = contextInfo.quotedMessage as BaileysBodyContent;
-    const fromMe = resolveQuotedFromMe(contextInfo.participant, selfIds);
-    context.quotedMessage = {
-      id: contextInfo.stanzaId,
-      body: extractBaileysBody(qm),
-      ...(fromMe !== undefined ? { fromMe } : {}),
-    };
+  const quotedMessage = extractBaileysQuotedMessage(contextInfo, selfIds);
+  if (quotedMessage) {
+    context.quotedMessage = quotedMessage;
   }
 
   return context;
@@ -1062,11 +1100,6 @@ export function storedKeyInChat(
   return neutral(raw) === want || neutral(baileysChatJid(raw, key.participant, key.fromMe === true)) === want;
 }
 
-function isPersonWaId(jid: string): boolean {
-  const { kind, userPart } = parseWaId(jid);
-  return (kind === 'user' || kind === 'lid') && userPart.length > 0;
-}
-
 /**
  * Resolve the alternate neutral person JID (`<phone>@c.us` or `<lid>@lid`, no `:device` suffix)
  * from a Baileys `remoteJidAlt` / `participantAlt` key field. Uses `toNeutralJid` without LID->phone
@@ -1079,16 +1112,16 @@ function resolveAltPersonJid(
   rawPrimary: string,
   rawAlt: string | null | undefined,
 ): string | undefined {
-  if (!rawAlt || !isPersonWaId(rawAlt)) {
+  if (!rawAlt || !isIndividualWid(rawAlt)) {
     return undefined;
   }
   const emittedNeutral = toNeutralJid(emittedPrimary);
-  const neutralAlt = toNeutralJid(rawAlt);
+  const neutralAlt = toNeutralJid(rawAlt.trim());
   if (neutralAlt !== emittedPrimary && neutralAlt !== emittedNeutral) {
     return neutralAlt;
   }
-  if (isPersonWaId(rawPrimary)) {
-    const neutralPrimary = toNeutralJid(rawPrimary);
+  if (isIndividualWid(rawPrimary)) {
+    const neutralPrimary = toNeutralJid(rawPrimary.trim());
     if (neutralPrimary !== emittedPrimary && neutralPrimary !== emittedNeutral) {
       return neutralPrimary;
     }
@@ -1133,7 +1166,9 @@ export function buildIncomingMessageFromBaileys(
     isStatusBroadcast,
   };
 
-  if (!isGroup && !isStatusBroadcast) {
+  // Emit chatIdAlt only when the effective chat is an individual (excludes groups, status,
+  // channels, and outgoing broadcast lists where Baileys puts the sender's alt in remoteJidAlt).
+  if (incoming.kind === 'individual' && isIndividualWid(rawEffectiveChatId)) {
     const chatIdAlt = resolveAltPersonJid(chatId, rawEffectiveChatId, fields.remoteJidAlt);
     if (chatIdAlt) {
       incoming.chatIdAlt = chatIdAlt;
@@ -1215,17 +1250,7 @@ export function buildIncomingMessageFromBaileys(
     incoming.mentionedIds = fields.mentionedJids.map(normalizeJid);
   }
 
-  if (fields.isForwarded === true) {
-    incoming.isForwarded = true;
-  }
-  if (
-    typeof fields.forwardingScore === 'number' &&
-    Number.isFinite(fields.forwardingScore) &&
-    fields.forwardingScore > 0
-  ) {
-    incoming.forwardingScore = fields.forwardingScore;
-    incoming.isForwarded = true;
-  }
+  Object.assign(incoming, normalizeForwardingMetadata(fields));
 
   return incoming;
 }

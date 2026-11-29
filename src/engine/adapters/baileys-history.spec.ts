@@ -1,4 +1,5 @@
-import type { WASocket } from '@whiskeysockets/baileys';
+import type { WAMessage, WASocket } from '@whiskeysockets/baileys';
+import type { IncomingMessage } from '../interfaces/whatsapp-engine.interface';
 import { BaileysHistory, BaileysHistoryHost } from './baileys-history';
 
 /**
@@ -225,5 +226,178 @@ describe('hydrateNames', () => {
 
     expect(set).not.toHaveBeenCalled();
     expect(resyncAppState).toHaveBeenCalledWith([...PATCH_NAMES], false);
+  });
+});
+
+describe('captureHistoryMessages', () => {
+  function historyForCapture(
+    opts: {
+      selfJid?: string;
+      selfLid?: string;
+      lidToPhone?: Record<string, string>;
+    } = {},
+  ) {
+    const captured: IncomingMessage[][] = [];
+    const lidToPhone = opts.lidToPhone ?? {};
+    const socket = {
+      user: {
+        id: opts.selfJid ?? '628000000000:1@s.whatsapp.net',
+        lid: opts.selfLid ?? '777666555444:2@lid',
+      },
+    } as unknown as WASocket;
+    const host: BaileysHistoryHost = {
+      getSocket: () => socket,
+      getSocketOrNull: () => socket,
+      logger: {
+        warn: jest.fn(),
+        debug: jest.fn(),
+        info: jest.fn(),
+        error: jest.fn(),
+      } as unknown as BaileysHistoryHost['logger'],
+      toNeutralJid: (jid: string) => {
+        const bare = jid.split('@')[0].split(':')[0];
+        if (jid.endsWith('@lid')) {
+          return lidToPhone[`${bare}@lid`] ?? `${bare}@lid`;
+        }
+        if (jid.endsWith('@s.whatsapp.net')) {
+          return `${bare}@c.us`;
+        }
+        return jid;
+      },
+      normalizedSelfJid: () => '628000000000@c.us',
+      loadLib: () =>
+        Promise.resolve({
+          normalizeMessageContent: (m: unknown) => m,
+          getContentType: (m: Record<string, unknown>) => Object.keys(m)[0],
+        } as unknown as Awaited<ReturnType<BaileysHistoryHost['loadLib']>>),
+      recordMessage: jest.fn(),
+      upsertContacts: jest.fn(),
+      upsertChats: jest.fn(),
+      contactCount: () => 0,
+      extractEphemeralDuration: jest.fn(() => undefined),
+      getOnHistoryMessages: () => msgs => captured.push(msgs),
+    };
+    return { history: new BaileysHistory(host), captured };
+  }
+
+  it('populates chatIdAlt on DMs and authorAlt on groups from explicit HistorySync lidPnMappings', async () => {
+    const { history: h, captured } = historyForCapture({
+      lidToPhone: {
+        '999888777666@lid': '628111000111@c.us',
+        '555444333222@lid': '628222000222@c.us',
+      },
+    });
+
+    const messages = [
+      // Real HistorySync MessageKey has no remoteJidAlt or participantAlt fields.
+      {
+        key: { id: 'H-DM-LID', remoteJid: '999888777666@lid', fromMe: false },
+        messageTimestamp: 1_700_000_001,
+        message: { conversation: 'dm from lid' },
+      },
+      {
+        key: { id: 'H-DM-PN', remoteJid: '628111000111@s.whatsapp.net', fromMe: true },
+        messageTimestamp: 1_700_000_002,
+        message: { conversation: 'dm from pn' },
+      },
+      {
+        key: {
+          id: 'H-GRP',
+          remoteJid: '120363000000000000@g.us',
+          participant: '555444333222@lid',
+          fromMe: false,
+        },
+        messageTimestamp: 1_700_000_003,
+        message: { conversation: 'group msg' },
+      },
+      // Ambiguous phone mapped to two different LIDs must not guess.
+      {
+        key: { id: 'H-AMBIG', remoteJid: '628333000333@s.whatsapp.net', fromMe: false },
+        messageTimestamp: 1_700_000_004,
+        message: { conversation: 'ambiguous' },
+      },
+    ] as unknown as WAMessage[];
+
+    await h.captureHistoryMessages(messages, [
+      { lid: '999888777666@lid', pn: '628111000111@s.whatsapp.net' },
+      { lid: '555444333222@lid', pn: '628222000222@s.whatsapp.net' },
+      { lid: '111111111111@lid', pn: '628333000333@s.whatsapp.net' },
+      { lid: '222222222222@lid', pn: '628333000333@s.whatsapp.net' },
+    ]);
+
+    expect(captured).toHaveLength(1);
+    const [dmLid, dmPn, grp, ambig] = captured[0];
+    expect(dmLid.chatId).toBe('628111000111@c.us');
+    expect(dmLid.chatIdAlt).toBe('999888777666@lid');
+    expect(dmPn.chatId).toBe('628111000111@c.us');
+    expect(dmPn.chatIdAlt).toBe('999888777666@lid');
+    expect(grp.chatIdAlt).toBeUndefined();
+    expect(grp.author).toBe('628222000222@c.us');
+    expect(grp.authorAlt).toBe('555444333222@lid');
+    expect(ambig.chatIdAlt).toBeUndefined();
+  });
+
+  it('preserves quotedMessage with identity-aware fromMe on history backfill for both self phone JID and self LID', async () => {
+    const { history: h, captured } = historyForCapture({
+      selfJid: '628000000000:1@s.whatsapp.net',
+      selfLid: '777666555444:2@lid',
+    });
+
+    const messages = [
+      {
+        key: { id: 'H-Q-PHONE', remoteJid: '628111000111@s.whatsapp.net', fromMe: false },
+        messageTimestamp: 1_700_000_010,
+        message: {
+          extendedTextMessage: {
+            text: 'reply to self phone',
+            contextInfo: {
+              stanzaId: 'ORIG-1',
+              participant: '628000000000@s.whatsapp.net',
+              quotedMessage: { conversation: 'my phone msg' },
+            },
+          },
+        },
+      },
+      {
+        key: { id: 'H-Q-LID', remoteJid: '628111000111@s.whatsapp.net', fromMe: false },
+        messageTimestamp: 1_700_000_011,
+        message: {
+          extendedTextMessage: {
+            text: 'reply to self lid',
+            contextInfo: {
+              stanzaId: 'ORIG-2',
+              participant: '777666555444:9@lid',
+              quotedMessage: { conversation: 'my lid msg' },
+            },
+          },
+        },
+      },
+      {
+        key: { id: 'H-Q-PEER', remoteJid: '628111000111@s.whatsapp.net', fromMe: true },
+        messageTimestamp: 1_700_000_012,
+        message: {
+          extendedTextMessage: {
+            text: 'reply to peer',
+            contextInfo: {
+              stanzaId: 'ORIG-3',
+              participant: '628111000111@s.whatsapp.net',
+              quotedMessage: { conversation: 'peer msg' },
+              isForwarded: true,
+              forwardingScore: 2,
+            },
+          },
+        },
+      },
+    ] as unknown as WAMessage[];
+
+    await h.captureHistoryMessages(messages);
+
+    expect(captured).toHaveLength(1);
+    const [qPhone, qLid, qPeer] = captured[0];
+    expect(qPhone.quotedMessage).toEqual({ id: 'ORIG-1', body: 'my phone msg', fromMe: true });
+    expect(qLid.quotedMessage).toEqual({ id: 'ORIG-2', body: 'my lid msg', fromMe: true });
+    expect(qPeer.quotedMessage).toEqual({ id: 'ORIG-3', body: 'peer msg', fromMe: false });
+    expect(qPeer.isForwarded).toBe(true);
+    expect(qPeer.forwardingScore).toBe(2);
   });
 });
