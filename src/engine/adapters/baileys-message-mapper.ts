@@ -1,5 +1,5 @@
 import { DeliveryStatus, IncomingMessage, MessageType } from '../interfaces/whatsapp-engine.interface';
-import { chatKind } from '../identity/wa-id';
+import { chatKind, parseWaId, toNeutralJid } from '../identity/wa-id';
 
 /**
  * Content types that change or annotate another message and carry nothing of their own: a poll vote,
@@ -796,6 +796,7 @@ export function extractBaileysLocation(
 interface BaileysContextCarrier {
   contextInfo?: {
     stanzaId?: string | null;
+    participant?: string | null;
     quotedMessage?: unknown;
     expiration?: number | null;
     mentionedJid?: string[] | null;
@@ -843,6 +844,48 @@ export interface BaileysMessageContext {
   forwardingScore?: number;
 }
 
+/** The session's own WhatsApp identities, used to determine whether a quoted message was sent by self. */
+export interface BaileysSelfIds {
+  /** Session's own phone JID (`<phone>@s.whatsapp.net`, `<phone>:device@s.whatsapp.net`, or `<phone>@c.us`). */
+  jid?: string | null;
+  /** Session's own privacy JID (`<lid>@lid` or `<lid>:device@lid`). */
+  lid?: string | null;
+}
+
+/**
+ * Determine whether `contextInfo.participant` matches one of this session's own identities.
+ * Compares user-parts via `parseWaId` so multi-device suffixes (`:12`) and phone-dialect aliases
+ * (`@s.whatsapp.net` / `@c.us` / `@hosted`) do not break the match. Returns `undefined` when
+ * `participant` is absent (ambiguous in 1:1 chats) or when the matching self identity kind is unknown.
+ */
+function resolveQuotedFromMe(
+  participant: string | null | undefined,
+  selfIds: BaileysSelfIds | undefined,
+): boolean | undefined {
+  if (!participant || !selfIds) {
+    return undefined;
+  }
+  const parsed = parseWaId(participant);
+  if (!parsed.userPart) {
+    return undefined;
+  }
+  if (parsed.kind === 'user') {
+    const selfPhone = selfIds.jid ? parseWaId(selfIds.jid) : undefined;
+    if (selfPhone?.kind === 'user' && selfPhone.userPart) {
+      return parsed.userPart === selfPhone.userPart;
+    }
+    return undefined;
+  }
+  if (parsed.kind === 'lid') {
+    const selfLid = selfIds.lid ? parseWaId(selfIds.lid) : undefined;
+    if (selfLid?.kind === 'lid' && selfLid.userPart) {
+      return parsed.userPart === selfLid.userPart;
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
 /**
  * Extract the quoted message, the disappearing-messages timer, the mention list and the extended-text
  * styling from an inbound message's content. Pass the NORMALIZED content: a live disappearing message
@@ -850,7 +893,7 @@ export interface BaileysMessageContext {
  * carries the `contextInfo`. The raw wrapper exposes none at top level, so both the quote and the
  * timer (`contextInfo.expiration`) would be missed if the raw content were passed here.
  */
-export function extractBaileysContext(content: BaileysContextContent): BaileysMessageContext {
+export function extractBaileysContext(content: BaileysContextContent, selfIds?: BaileysSelfIds): BaileysMessageContext {
   const subForContext =
     content.extendedTextMessage ??
     content.imageMessage ??
@@ -904,7 +947,12 @@ export function extractBaileysContext(content: BaileysContextContent): BaileysMe
     // poll or interactive shape carries its text instead of an empty string — matching wwjs, whose
     // quote is a full Message and therefore shows the same body it would show unquoted.
     const qm = contextInfo.quotedMessage as BaileysBodyContent;
-    context.quotedMessage = { id: contextInfo.stanzaId, body: extractBaileysBody(qm) };
+    const fromMe = resolveQuotedFromMe(contextInfo.participant, selfIds);
+    context.quotedMessage = {
+      id: contextInfo.stanzaId,
+      body: extractBaileysBody(qm),
+      ...(fromMe !== undefined ? { fromMe } : {}),
+    };
   }
 
   return context;
@@ -943,9 +991,13 @@ export interface BaileysIncomingFields {
   id: string;
   /** The chat JID (`key.remoteJid`): a contact, a `@g.us` group, `status@broadcast`, or a broadcast list. */
   remoteJid: string;
+  /** Alternate chat JID (`key.remoteJidAlt`), when WhatsApp includes the other dialect of a 1:1 peer. */
+  remoteJidAlt?: string;
   fromMe: boolean;
   /** Sender in a group, status or broadcast list (`key.participant`); `remoteJid` names the chat. */
   participant?: string;
+  /** Alternate sender JID (`key.participantAlt`) in a group, when WhatsApp includes the other dialect. */
+  participantAlt?: string;
   body: string;
   /** Result of `getContentType(msg.message)`. */
   contentType: string | undefined;
@@ -1010,6 +1062,40 @@ export function storedKeyInChat(
   return neutral(raw) === want || neutral(baileysChatJid(raw, key.participant, key.fromMe === true)) === want;
 }
 
+function isPersonWaId(jid: string): boolean {
+  const { kind, userPart } = parseWaId(jid);
+  return (kind === 'user' || kind === 'lid') && userPart.length > 0;
+}
+
+/**
+ * Resolve the alternate neutral person JID (`<phone>@c.us` or `<lid>@lid`, no `:device` suffix)
+ * from a Baileys `remoteJidAlt` / `participantAlt` key field. Uses `toNeutralJid` without LID->phone
+ * resolution so a LID alt is not collapsed back onto the phone primary. When `normalizeJid` already
+ * resolved a LID `rawPrimary` onto the phone that `rawAlt` carries, surfaces the LID from
+ * `rawPrimary` so neither side of WhatsApp's pair is lost.
+ */
+function resolveAltPersonJid(
+  emittedPrimary: string,
+  rawPrimary: string,
+  rawAlt: string | null | undefined,
+): string | undefined {
+  if (!rawAlt || !isPersonWaId(rawAlt)) {
+    return undefined;
+  }
+  const emittedNeutral = toNeutralJid(emittedPrimary);
+  const neutralAlt = toNeutralJid(rawAlt);
+  if (neutralAlt !== emittedPrimary && neutralAlt !== emittedNeutral) {
+    return neutralAlt;
+  }
+  if (isPersonWaId(rawPrimary)) {
+    const neutralPrimary = toNeutralJid(rawPrimary);
+    if (neutralPrimary !== emittedPrimary && neutralPrimary !== emittedNeutral) {
+      return neutralPrimary;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Build a neutral {@link IncomingMessage} from extracted Baileys fields. The chat is `remoteJid`
  * (Baileys reports the conversation directly), except that a received broadcast-list message is filed
@@ -1027,7 +1113,8 @@ export function buildIncomingMessageFromBaileys(
   const rawChatId = fields.remoteJid;
   const isGroup = rawChatId.endsWith('@g.us');
   const isStatusBroadcast = rawChatId === 'status@broadcast';
-  const chatId = normalizeJid(baileysChatJid(rawChatId, fields.participant, fields.fromMe));
+  const rawEffectiveChatId = baileysChatJid(rawChatId, fields.participant, fields.fromMe);
+  const chatId = normalizeJid(rawEffectiveChatId);
   const self = normalizeJid(fields.selfJid ?? '');
 
   const incoming: IncomingMessage = {
@@ -1046,6 +1133,13 @@ export function buildIncomingMessageFromBaileys(
     isStatusBroadcast,
   };
 
+  if (!isGroup && !isStatusBroadcast) {
+    const chatIdAlt = resolveAltPersonJid(chatId, rawEffectiveChatId, fields.remoteJidAlt);
+    if (chatIdAlt) {
+      incoming.chatIdAlt = chatIdAlt;
+    }
+  }
+
   // The sender behind a group message, the poster behind a status broadcast and the sender behind a
   // broadcast-list message all live in `participant` (exposed as `author`). Without the status arm,
   // buildIncomingStatus can only resolve the poster to the pseudo-JID itself and drops every Baileys
@@ -1053,6 +1147,10 @@ export function buildIncomingMessageFromBaileys(
   // (or names the account, for a list message it sent).
   if ((isGroup || rawChatId.endsWith('@broadcast')) && fields.participant) {
     incoming.author = normalizeJid(fields.participant);
+    const authorAlt = resolveAltPersonJid(incoming.author, fields.participant, fields.participantAlt);
+    if (authorAlt) {
+      incoming.authorAlt = authorAlt;
+    }
   }
 
   // The lid check uses the RAW sender (participant in a group, else the chat JID) before normalization.

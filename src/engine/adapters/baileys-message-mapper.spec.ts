@@ -283,6 +283,71 @@ describe('extractBaileysContext (quoted body shares the live body extractor)', (
     ).toEqual({ id: 'wamid.prompt', body: 'Pick one' });
   });
 
+  describe('quotedMessage.fromMe', () => {
+    const selfIds = { jid: '628111000111@s.whatsapp.net', lid: '999888777666@lid' };
+    const quoteWithParticipant = (participant?: string, ids: { jid?: string; lid?: string } = selfIds) =>
+      extractBaileysContext(
+        {
+          extendedTextMessage: {
+            contextInfo: {
+              stanzaId: 'wamid.q1',
+              participant,
+              quotedMessage: { conversation: 'hi' },
+            },
+          },
+        },
+        ids,
+      ).quotedMessage;
+
+    it('sets fromMe true when participant matches own phone JID', () => {
+      expect(quoteWithParticipant('628111000111@s.whatsapp.net')).toEqual({
+        id: 'wamid.q1',
+        body: 'hi',
+        fromMe: true,
+      });
+    });
+
+    it('sets fromMe true when participant matches own LID', () => {
+      expect(quoteWithParticipant('999888777666@lid')).toEqual({
+        id: 'wamid.q1',
+        body: 'hi',
+        fromMe: true,
+      });
+    });
+
+    it('matches across multi-device suffixes on both phone JID and LID', () => {
+      expect(
+        quoteWithParticipant('628111000111:12@s.whatsapp.net', {
+          jid: '628111000111:0@s.whatsapp.net',
+          lid: '999888777666:4@lid',
+        })?.fromMe,
+      ).toBe(true);
+      expect(
+        quoteWithParticipant('999888777666:9@lid', {
+          jid: '628111000111:0@s.whatsapp.net',
+          lid: '999888777666:4@lid',
+        })?.fromMe,
+      ).toBe(true);
+    });
+
+    it('sets fromMe false when participant is someone else (phone or LID)', () => {
+      expect(quoteWithParticipant('628999999999@s.whatsapp.net')?.fromMe).toBe(false);
+      expect(quoteWithParticipant('111222333444@lid')?.fromMe).toBe(false);
+    });
+
+    it('omits fromMe when participant is absent', () => {
+      const q = quoteWithParticipant(undefined);
+      expect(q).toEqual({ id: 'wamid.q1', body: 'hi' });
+      expect('fromMe' in q!).toBe(false);
+    });
+
+    it('omits fromMe when own LID is unknown and participant is a LID', () => {
+      const q = quoteWithParticipant('111222333444@lid', { jid: '628111000111@s.whatsapp.net' });
+      expect(q).toEqual({ id: 'wamid.q1', body: 'hi' });
+      expect('fromMe' in q!).toBe(false);
+    });
+  });
+
   it('extracts isForwarded and forwardingScore from a forwarded voice note (audioMessage)', () => {
     const ctx = extractBaileysContext({
       audioMessage: {
@@ -1219,5 +1284,114 @@ describe('isBaileysCatalogShare (the productMessage arm with no product)', () =>
     expect(isBaileysCatalogShare({ productMessage: { product: { productId: '2' }, catalog: { title: 'S' } } })).toBe(
       false,
     );
+  });
+});
+
+describe('buildIncomingMessageFromBaileys (chatIdAlt and authorAlt)', () => {
+  const baseFields: BaileysIncomingFields = {
+    id: 'wamid.alt1',
+    remoteJid: '628111000111@s.whatsapp.net',
+    fromMe: false,
+    body: 'hi',
+    contentType: 'conversation',
+    timestamp: 1_700_000_000,
+    selfJid: '628000000000@s.whatsapp.net',
+  };
+
+  const toNeutral = (jid: string): string => {
+    if (jid.endsWith('@s.whatsapp.net')) return `${jid.split('@')[0].split(':')[0]}@c.us`;
+    if (jid.endsWith('@lid')) return `${jid.split('@')[0].split(':')[0]}@lid`;
+    return jid;
+  };
+
+  it('surfaces a neutralized LID chatIdAlt on a phone 1:1 chat (stripping device suffix)', () => {
+    const msg = buildIncomingMessageFromBaileys({ ...baseFields, remoteJidAlt: '999888777666:12@lid' }, toNeutral);
+    expect(msg.chatId).toBe('628111000111@c.us');
+    expect(msg.chatIdAlt).toBe('999888777666@lid');
+  });
+
+  it('surfaces a neutralized phone chatIdAlt on a LID 1:1 chat when LID stays unresolved', () => {
+    const msg = buildIncomingMessageFromBaileys(
+      {
+        ...baseFields,
+        remoteJid: '999888777666@lid',
+        remoteJidAlt: '628111000111:5@s.whatsapp.net',
+      },
+      toNeutral,
+    );
+    expect(msg.chatId).toBe('999888777666@lid');
+    expect(msg.chatIdAlt).toBe('628111000111@c.us');
+  });
+
+  it('keeps the LID in chatIdAlt when normalizeJid already resolved a LID remoteJid to the phone in remoteJidAlt', () => {
+    const resolvingNormalizer = (jid: string): string =>
+      jid.startsWith('999888777666') ? '628111000111@c.us' : toNeutral(jid);
+    const msg = buildIncomingMessageFromBaileys(
+      {
+        ...baseFields,
+        remoteJid: '999888777666@lid',
+        remoteJidAlt: '628111000111@s.whatsapp.net',
+      },
+      resolvingNormalizer,
+    );
+    expect(msg.chatId).toBe('628111000111@c.us');
+    expect(msg.chatIdAlt).toBe('999888777666@lid');
+  });
+
+  it('omits chatIdAlt when remoteJidAlt neutralizes to the same id as chatId', () => {
+    const msg = buildIncomingMessageFromBaileys(
+      { ...baseFields, remoteJidAlt: '628111000111:7@s.whatsapp.net' },
+      toNeutral,
+    );
+    expect(msg.chatIdAlt).toBeUndefined();
+    expect('chatIdAlt' in msg).toBe(false);
+  });
+
+  it('omits chatIdAlt when remoteJidAlt is a non-person JID (group or status)', () => {
+    for (const remoteJidAlt of ['120363000000000000@g.us', 'status@broadcast', '12345@newsletter']) {
+      const msg = buildIncomingMessageFromBaileys({ ...baseFields, remoteJidAlt }, toNeutral);
+      expect(msg.chatIdAlt).toBeUndefined();
+      expect('chatIdAlt' in msg).toBe(false);
+    }
+  });
+
+  it('surfaces authorAlt on group messages from participantAlt and omits chatIdAlt', () => {
+    const msg = buildIncomingMessageFromBaileys(
+      {
+        ...baseFields,
+        remoteJid: '120363000000000000@g.us',
+        remoteJidAlt: '999888777666@lid',
+        participant: '628222000222@s.whatsapp.net',
+        participantAlt: '555444333222:3@lid',
+      },
+      toNeutral,
+    );
+    expect(msg.chatIdAlt).toBeUndefined();
+    expect(msg.author).toBe('628222000222@c.us');
+    expect(msg.authorAlt).toBe('555444333222@lid');
+  });
+
+  it('omits authorAlt when participantAlt matches author or is not a person JID', () => {
+    const same = buildIncomingMessageFromBaileys(
+      {
+        ...baseFields,
+        remoteJid: '120363000000000000@g.us',
+        participant: '628222000222@s.whatsapp.net',
+        participantAlt: '628222000222:4@s.whatsapp.net',
+      },
+      toNeutral,
+    );
+    expect(same.authorAlt).toBeUndefined();
+
+    const nonPerson = buildIncomingMessageFromBaileys(
+      {
+        ...baseFields,
+        remoteJid: '120363000000000000@g.us',
+        participant: '628222000222@s.whatsapp.net',
+        participantAlt: 'status@broadcast',
+      },
+      toNeutral,
+    );
+    expect(nonPerson.authorAlt).toBeUndefined();
   });
 });

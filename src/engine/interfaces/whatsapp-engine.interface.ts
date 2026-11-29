@@ -98,6 +98,13 @@ export interface IncomingMessage {
   from: string;
   to: string;
   chatId: string;
+  /**
+   * Alternate neutral person JID for a 1:1 chat (`<phone>@c.us` or `<lid>@lid`, no `:device`
+   * suffix), surfaced from Baileys `key.remoteJidAlt` when it names a person and differs from
+   * `chatId`. Lets consumers correlate a phone chat and a LID contact directly from WhatsApp's
+   * own key evidence. Omitted when absent, non-person, or equal to `chatId` (and on whatsapp-web.js).
+   */
+  chatIdAlt?: string;
   body: string;
   type: MessageType;
   timestamp: number;
@@ -121,6 +128,12 @@ export interface IncomingMessage {
    * repeats it.
    */
   author?: string;
+  /**
+   * Alternate neutral person JID for `author` on group/broadcast messages (`<phone>@c.us` or
+   * `<lid>@lid`, no `:device` suffix), surfaced from Baileys `key.participantAlt` when it names a
+   * person and differs from `author`. Omitted otherwise (and on whatsapp-web.js).
+   */
+  authorAlt?: string;
   /** WIDs @mentioned in the message (empty/absent when none). Surfaced for command targeting. */
   mentionedIds?: string[];
   /** Set for `call` (call_log) messages: video vs voice, and whether an incoming call went unanswered. */
@@ -199,6 +212,11 @@ export interface IncomingMessage {
   quotedMessage?: {
     id: string;
     body: string;
+    /**
+     * True when the quoted message was sent by this session's own account, false when known to be
+     * someone else's, and omitted when authorship cannot be determined.
+     */
+    fromMe?: boolean;
   };
   location?: {
     latitude: number;

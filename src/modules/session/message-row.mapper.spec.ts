@@ -20,6 +20,15 @@ describe('buildMessageMetadata', () => {
     expect(buildMessageMetadata(msg({ quotedMessage } as Partial<IncomingMessage>))).toEqual({ quotedMessage });
   });
 
+  it('preserves quotedMessage.fromMe in stored metadata when present', () => {
+    expect(buildMessageMetadata(msg({ quotedMessage: { id: 'q1', body: 'mine', fromMe: true } }))).toEqual({
+      quotedMessage: { id: 'q1', body: 'mine', fromMe: true },
+    });
+    expect(buildMessageMetadata(msg({ quotedMessage: { id: 'q2', body: 'theirs', fromMe: false } }))).toEqual({
+      quotedMessage: { id: 'q2', body: 'theirs', fromMe: false },
+    });
+  });
+
   it('stores call metadata', () => {
     const call = { video: false, missed: false };
 
@@ -57,6 +66,19 @@ describe('buildMessageMetadata', () => {
   it('omits isForwarded and forwardingScore when not forwarded', () => {
     expect(buildMessageMetadata(msg({ isForwarded: false, forwardingScore: 0 }))).toBeUndefined();
     expect(buildMessageMetadata(msg({ isForwarded: true, forwardingScore: 0 }))).toEqual({ isForwarded: true });
+  });
+
+  it('stores chatIdAlt and authorAlt in metadata when present', () => {
+    expect(buildMessageMetadata(msg({ chatIdAlt: '999888777666@lid' }))).toEqual({
+      chatIdAlt: '999888777666@lid',
+    });
+    expect(buildMessageMetadata(msg({ authorAlt: '555444333222@lid' }))).toEqual({
+      authorAlt: '555444333222@lid',
+    });
+    expect(buildMessageMetadata(msg({ chatIdAlt: '999888777666@lid', authorAlt: '555444333222@lid' }))).toEqual({
+      chatIdAlt: '999888777666@lid',
+      authorAlt: '555444333222@lid',
+    });
   });
 
   it('stores every present field together', () => {
