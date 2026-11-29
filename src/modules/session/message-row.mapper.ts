@@ -29,7 +29,10 @@ export const OMITTED_MEDIA = { mimetype: '', omitted: true } as const;
  *   and an empty object would be noise).
  */
 export function buildMessageMetadata(
-  message: Pick<IncomingMessage, 'media' | 'quotedMessage' | 'call' | 'buttons' | 'type' | 'location'>,
+  message: Pick<
+    IncomingMessage,
+    'media' | 'quotedMessage' | 'call' | 'buttons' | 'type' | 'location' | 'isForwarded' | 'forwardingScore'
+  >,
   synthesizeOmittedMedia = false,
 ): Record<string, unknown> | undefined {
   const metadata: Record<string, unknown> = {};
@@ -50,6 +53,17 @@ export function buildMessageMetadata(
   // Business prompt choices (Baileys). Kept so the dashboard can re-render clickable buttons after reload.
   if (message.buttons?.length) {
     metadata.buttons = message.buttons;
+  }
+  if (message.isForwarded === true) {
+    metadata.isForwarded = true;
+  }
+  if (
+    typeof message.forwardingScore === 'number' &&
+    Number.isFinite(message.forwardingScore) &&
+    message.forwardingScore > 0
+  ) {
+    metadata.forwardingScore = message.forwardingScore;
+    metadata.isForwarded = true;
   }
   return Object.keys(metadata).length > 0 ? metadata : undefined;
 }

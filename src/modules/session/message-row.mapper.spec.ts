@@ -39,6 +39,26 @@ describe('buildMessageMetadata', () => {
     expect(buildMessageMetadata(msg({ buttons: [] }))).toBeUndefined();
   });
 
+  it('stores isForwarded and positive forwardingScore in metadata', () => {
+    expect(buildMessageMetadata(msg({ isForwarded: true, forwardingScore: 5 }))).toEqual({
+      isForwarded: true,
+      forwardingScore: 5,
+    });
+  });
+
+  it('stores isForwarded on history-backfilled forwarded voice notes alongside omitted media', () => {
+    expect(buildMessageMetadata(msg({ type: 'voice', isForwarded: true, forwardingScore: 2 }), true)).toEqual({
+      media: { mimetype: '', omitted: true },
+      isForwarded: true,
+      forwardingScore: 2,
+    });
+  });
+
+  it('omits isForwarded and forwardingScore when not forwarded', () => {
+    expect(buildMessageMetadata(msg({ isForwarded: false, forwardingScore: 0 }))).toBeUndefined();
+    expect(buildMessageMetadata(msg({ isForwarded: true, forwardingScore: 0 }))).toEqual({ isForwarded: true });
+  });
+
   it('stores every present field together', () => {
     const built = buildMessageMetadata(
       msg({

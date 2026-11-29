@@ -168,6 +168,43 @@ describe('buildIncomingMessageBase', () => {
     expect(r.product).toBeUndefined();
     expect(r.order).toBeUndefined();
   });
+
+  it('maps a forwarded voice note (ptt) with isForwarded and forwardingScore', () => {
+    const r = buildIncomingMessageBase({
+      ...base,
+      type: 'ptt',
+      body: '',
+      isForwarded: true,
+      forwardingScore: 5,
+    });
+    expect(r.type).toBe('voice');
+    expect(r.isForwarded).toBe(true);
+    expect(r.forwardingScore).toBe(5);
+  });
+
+  it('maps isForwarded without forwardingScore when score is 0 or absent', () => {
+    const r = buildIncomingMessageBase({
+      ...base,
+      isForwarded: true,
+      forwardingScore: 0,
+    });
+    expect(r.isForwarded).toBe(true);
+    expect('forwardingScore' in r).toBe(false);
+  });
+
+  it('omits isForwarded and forwardingScore when not forwarded', () => {
+    const plain = buildIncomingMessageBase(base);
+    expect('isForwarded' in plain).toBe(false);
+    expect('forwardingScore' in plain).toBe(false);
+
+    const explicitFalse = buildIncomingMessageBase({
+      ...base,
+      isForwarded: false,
+      forwardingScore: 0,
+    });
+    expect('isForwarded' in explicitFalse).toBe(false);
+    expect('forwardingScore' in explicitFalse).toBe(false);
+  });
 });
 
 describe('mapWwebjsMessageType (engine type-token -> neutral MessageType boundary, #265)', () => {

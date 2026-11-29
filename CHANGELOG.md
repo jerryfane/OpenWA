@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Surface WhatsApp's forwarded flag (`isForwarded: true`) and positive forwarding score (`forwardingScore`) on `IncomingMessage`, `message.received` webhooks, and stored message row `metadata` across both Baileys (live and history backfill) and whatsapp-web.js (live, own-send, and history), omitting both fields when a message was not forwarded.
+
 ### Fixed
 
 - Preserve location coordinates and supplied place details in `metadata.location` for stored messages, including live inbound messages and history ingestion. HTTP message history now retains location pins instead of dropping the payload; existing rows without coordinates cannot be reconstructed.
