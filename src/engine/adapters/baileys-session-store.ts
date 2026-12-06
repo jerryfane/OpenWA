@@ -383,6 +383,50 @@ export class BaileysSessionStore {
   }
 
   /**
+   * Learn lid<->phone pairs that came from old history (buffered history sync). A pair can only fill
+   * a gap, never replace anything: it is stored when it is the batch's only pair for both its lid and
+   * its phone, and when neither side is mapped yet, in this session or in the persisted table. So
+   * however history chunks, history contacts and live `lid-mapping.update` events interleave, history
+   * cannot undo a mapping learned elsewhere. The cache is checked again after the table reads, so a
+   * live mapping learned meanwhile still wins. A table read that fails stores nothing.
+   */
+  async addHistoryLidMappings(mappings: { lid?: string; pn?: string }[]): Promise<void> {
+    const phonesOf = new Map<string, Set<string>>();
+    const lidsOf = new Map<string, Set<string>>();
+    for (const { lid, pn } of mappings) {
+      if (!lid || !pn || parseWaId(lid).kind !== 'lid' || parseWaId(pn).kind !== 'user') continue;
+      phonesOf.set(lid, (phonesOf.get(lid) ?? new Set()).add(pn));
+      lidsOf.set(pn, (lidsOf.get(pn) ?? new Set()).add(lid));
+    }
+    for (const [lid, phones] of phonesOf) {
+      const [pn] = phones;
+      if (phones.size !== 1 || lidsOf.get(pn)?.size !== 1 || this.mapsEither(lid, pn)) continue;
+      try {
+        const [stored, storedLids] = await Promise.all([
+          this.lidStore?.findPhoneForLid?.(lid),
+          this.lidStore?.findLidsForPhone?.(userPart(pn)),
+        ]);
+        if (stored || storedLids?.length) continue;
+      } catch {
+        continue;
+      }
+      if (this.mapsEither(lid, pn)) continue;
+      this.lidToPn.set(lid, pn);
+      this.persistLidMapping(lid, pn);
+    }
+  }
+
+  /** Whether this lid or this phone already has a mapping, in this session or the table's cache. */
+  private mapsEither(lid: string, pn: string): boolean {
+    if (this.lidToPn.has(lid) || typeof this.lidStore?.getCached(userPart(lid)) === 'string') return true;
+    if (this.lidStore?.lidsForPhone(userPart(pn)).length) return true;
+    for (const [, phone] of this.lidToPn.entries()) {
+      if (phone === pn) return true;
+    }
+    return false;
+  }
+
+  /**
    * Learn lid->pn mappings from an inbound message key (#362). Baileys v7 replaced the 6.7.x
    * `senderLid`/`senderPn`/`participantLid`/`participantPn` fields with `remoteJidAlt` (DM) and
    * `participantAlt` (group) — the "Alt" is always the other dialect of the same field

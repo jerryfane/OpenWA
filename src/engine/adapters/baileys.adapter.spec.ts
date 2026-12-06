@@ -31,6 +31,26 @@ function realEventBuffer(): ReturnType<typeof EventBufferModule.makeEventBuffer>
   return makeEventBuffer(noopLogger);
 }
 
+/** Send a live DM from 999888777666@lid only and return the chat id the adapter filed it under. */
+async function liveChatId(
+  ev: ReturnType<typeof realEventBuffer>,
+  onMessage: jest.Mock<void, [IncomingMessage]>,
+): Promise<string> {
+  const seen = onMessage.mock.calls.length;
+  ev.emit('messages.upsert', {
+    type: 'notify',
+    messages: [
+      {
+        key: { remoteJid: '999888777666@lid', fromMe: false, id: `LIVE-${seen}` },
+        message: { conversation: 'live' },
+        messageTimestamp: Math.floor(Date.now() / 1000),
+      },
+    ],
+  });
+  await new Promise(r => setImmediate(r));
+  return onMessage.mock.calls[seen][0].chatId;
+}
+
 jest.mock('../../common/media/load-remote-media', () => ({
   loadRemoteMediaBuffer: jest.fn(),
 }));
@@ -2584,9 +2604,10 @@ describe('BaileysAdapter inbound fan-out', () => {
     baileys.default.mockReturnValueOnce({ ...fakeSock, ev: realEv });
 
     const onHistoryMessages = jest.fn<void, [IncomingMessage[]]>();
+    const onMessage = jest.fn<void, [IncomingMessage]>();
     const adapter = newAdapter();
     try {
-      await adapter.initialize({ onHistoryMessages });
+      await adapter.initialize({ onHistoryMessages, onMessage });
 
       // Simulate Baileys' AwaitingInitialSync buffering (lib/Socket/chats.js:1082).
       realEv.buffer();
@@ -2622,12 +2643,15 @@ describe('BaileysAdapter inbound fan-out', () => {
       await new Promise(r => setImmediate(r));
 
       expect(onHistoryMessages).toHaveBeenCalledTimes(1);
-      // The pairs only resolve the alternates: nothing was stored, so the primary stays as sent.
+      // The backfill is mapped before the pairs are learned, so its primary stays as sent and the
+      // pair gives the alternate.
       const [dm, grp] = onHistoryMessages.mock.calls[0][0];
       expect(dm.chatId).toBe('999888777666@lid');
       expect(dm.chatIdAlt).toBe('628111000111@c.us');
       expect(grp.author).toBe('555444333222@lid');
       expect(grp.authorAlt).toBe('628222000222@c.us');
+      // Nothing mapped this lid before, so the pair filled the gap: later traffic resolves the phone.
+      expect(await liveChatId(realEv, onMessage)).toBe('628111000111@c.us');
     } finally {
       realEv.destroy();
     }
@@ -2686,7 +2710,7 @@ describe('BaileysAdapter inbound fan-out', () => {
     }
   });
 
-  it('never stores identity mappings from buffered history pairs', async () => {
+  it('never replaces a known mapping with buffered history pairs', async () => {
     const realEv = realEventBuffer();
     const baileys = jest.requireMock<{ default: jest.Mock }>('@whiskeysockets/baileys');
     baileys.default.mockReturnValueOnce({ ...fakeSock, ev: realEv });
@@ -2740,6 +2764,35 @@ describe('BaileysAdapter inbound fan-out', () => {
         expect(m.chatId).toBe('628333000333@c.us');
         expect(m.chatIdAlt).toBeUndefined();
       }
+    } finally {
+      realEv.destroy();
+    }
+  });
+
+  it('learns no mapping from buffered history pairs that disagree', async () => {
+    const realEv = realEventBuffer();
+    const baileys = jest.requireMock<{ default: jest.Mock }>('@whiskeysockets/baileys');
+    baileys.default.mockReturnValueOnce({ ...fakeSock, ev: realEv });
+
+    const onMessage = jest.fn<void, [IncomingMessage]>();
+    const adapter = newAdapter();
+    try {
+      await adapter.initialize({ onHistoryMessages: jest.fn(), onMessage });
+      realEv.buffer();
+      for (const pn of ['628111000111@s.whatsapp.net', '628222000222@s.whatsapp.net']) {
+        realEv.emit('messaging-history.set', {
+          chats: [],
+          contacts: [],
+          messages: [],
+          lidPnMappings: [{ lid: '999888777666@lid', pn }],
+          isLatest: false,
+        });
+      }
+      realEv.flush();
+      await new Promise(r => setImmediate(r));
+      await new Promise(r => setImmediate(r));
+
+      expect(await liveChatId(realEv, onMessage)).toBe('999888777666@lid');
     } finally {
       realEv.destroy();
     }

@@ -145,6 +145,8 @@ export interface BaileysLifecycleHost {
   removeChats: BaileysSessionStore['removeChats'];
   /** Learn lid<->phone mappings pushed by the socket (messaging-history.set, lid-mapping.update). */
   addLidMappings: BaileysSessionStore['addLidMappings'];
+  /** Learn pairs from buffered (old) history: fill-only, never replacing a known mapping. */
+  addHistoryLidMappings: BaileysSessionStore['addHistoryLidMappings'];
   handleMessagesUpsert: BaileysEvents['handleMessagesUpsert'];
   handleMessagesUpdate: BaileysEvents['handleMessagesUpdate'];
   logContactEvent: BaileysEvents['logContactEvent'];
@@ -494,12 +496,11 @@ export class BaileysLifecycle {
     // Baileys rc14 buffers initial `messaging-history.set` via makeEventBuffer
     // (lib/Socket/chats.js:1082, lib/Utils/event-buffer.js:221-287,544-556) and drops
     // `lidPnMappings` when consolidating buffered history sets. The pairs are caught as each set
-    // is emitted into the buffer and used ONLY as the backfill's lookup for alternate IDs: they are
-    // never written to the session's identity mappings. History is old by nature and its chunks,
-    // contacts and live `lid-mapping.update` events interleave in ways the buffer hides, so any
-    // write order chosen here can undo a newer mapping. The mappings therefore get exactly what the
-    // consolidated set carries, as before. Baileys' own LID store is not asked either:
-    // `getLIDsForPNs` sends live USync queries for unknown numbers.
+    // is emitted into the buffer. At the flush they resolve the backfill's alternate IDs and are
+    // learned fill-only (addHistoryLidMappings): an unambiguous pair whose lid and phone are both
+    // unmapped is stored, so phone-keyed history filters find the chat; a pair never replaces a
+    // mapping, whatever order chunks, history contacts and live `lid-mapping.update` events took.
+    // Baileys' own LID store is not asked: `getLIDsForPNs` sends live USync queries for unknown numbers.
     const bufferedLidPnMappings: { lid?: string; pn?: string }[] = [];
     if (typeof sock.ev.emit === 'function' && typeof sock.ev.isBuffering === 'function') {
       const originalEmit = sock.ev.emit.bind(sock.ev);
@@ -530,9 +531,10 @@ export class BaileysLifecycle {
         })),
       );
       this.host.upsertChats(history.chats);
-      // Buffered pairs are lookup-only (see above): only the set's own pairs are stored.
       this.host.addLidMappings(history.lidPnMappings ?? []);
-      const lidPnMappings = [...bufferedLidPnMappings.splice(0), ...(history.lidPnMappings ?? [])];
+      const buffered = bufferedLidPnMappings.splice(0);
+      void this.host.addHistoryLidMappings(buffered);
+      const lidPnMappings = [...buffered, ...(history.lidPnMappings ?? [])];
       void this.host.captureHistoryMessages(history.messages ?? [], lidPnMappings);
       this.host.logger.debug('History sync received', {
         action: 'baileys_history_set',

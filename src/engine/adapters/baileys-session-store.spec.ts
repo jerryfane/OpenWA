@@ -1315,6 +1315,70 @@ describe('BaileysSessionStore', () => {
     });
   });
 
+  describe('addHistoryLidMappings (pairs from buffered history fill gaps only)', () => {
+    const tableWith = (phoneOfLid: Record<string, string>, failing = false) => ({
+      getCached: jest.fn(() => undefined),
+      resolveLid: jest.fn(() => null),
+      lidsForPhone: jest.fn(() => [] as string[]),
+      findPhoneForLid: jest.fn((jid: string) =>
+        failing ? Promise.reject(new Error('db down')) : Promise.resolve(phoneOfLid[userPart(jid)] ?? null),
+      ),
+      findLidsForPhone: jest.fn((phone: string) =>
+        Promise.resolve(Object.keys(phoneOfLid).filter(lid => phoneOfLid[lid] === phone)),
+      ),
+      remember: jest.fn(() => Promise.resolve()),
+    });
+
+    it('stores a pair neither side of which is mapped yet', async () => {
+      const s = new BaileysSessionStore(tableWith({}), 'sess-1');
+      await s.addHistoryLidMappings([{ lid: '111@lid', pn: '628111@s.whatsapp.net' }]);
+      expect(s.toNeutralJid('111@lid')).toBe('628111@c.us');
+    });
+
+    it.each([
+      ['the lid is mapped in this session', { lid: '111@lid', pn: '628999@s.whatsapp.net' }, {}],
+      ['the phone is mapped in this session', { lid: '222@lid', pn: '628111@s.whatsapp.net' }, {}],
+      ['the lid is mapped in the table', undefined, { '111': '628999' }],
+      ['the phone is mapped in the table', undefined, { '222': '628111' }],
+    ])('stores nothing when %s', async (_label, sessionPair, table: Record<string, string>) => {
+      const store = tableWith(table);
+      const s = new BaileysSessionStore(store, 'sess-1');
+      if (sessionPair) s.addLidMappings([sessionPair]);
+      store.remember.mockClear();
+      await s.addHistoryLidMappings([{ lid: '111@lid', pn: '628111@s.whatsapp.net' }]);
+      expect(store.remember).not.toHaveBeenCalled();
+      expect(s.toNeutralJid('111@lid')).not.toBe('628111@c.us');
+    });
+
+    it('stores nothing for a lid or phone the batch pairs twice', async () => {
+      const store = tableWith({});
+      const s = new BaileysSessionStore(store, 'sess-1');
+      await s.addHistoryLidMappings([
+        { lid: '111@lid', pn: '628111@s.whatsapp.net' },
+        { lid: '111@lid', pn: '628222@s.whatsapp.net' },
+        { lid: '333@lid', pn: '628333@s.whatsapp.net' },
+        { lid: '444@lid', pn: '628333@s.whatsapp.net' },
+      ]);
+      expect(store.remember).not.toHaveBeenCalled();
+    });
+
+    it('stores nothing when the table cannot be read', async () => {
+      const store = tableWith({}, true);
+      const s = new BaileysSessionStore(store, 'sess-1');
+      await s.addHistoryLidMappings([{ lid: '111@lid', pn: '628111@s.whatsapp.net' }]);
+      expect(store.remember).not.toHaveBeenCalled();
+    });
+
+    it('keeps a live mapping learned while the table was being read', async () => {
+      const store = tableWith({});
+      const s = new BaileysSessionStore(store, 'sess-1');
+      const pending = s.addHistoryLidMappings([{ lid: '111@lid', pn: '628111@s.whatsapp.net' }]);
+      s.addLidMappings([{ lid: '111@lid', pn: '628999@s.whatsapp.net' }]);
+      await pending;
+      expect(s.toNeutralJid('111@lid')).toBe('628999@c.us');
+    });
+  });
+
   describe('map bounds (BAILEYS_SESSION_STORE_MAX_ENTRIES)', () => {
     const ENV = 'BAILEYS_SESSION_STORE_MAX_ENTRIES';
     const orig = process.env[ENV];
