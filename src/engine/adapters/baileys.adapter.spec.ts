@@ -2,6 +2,34 @@ import { EventEmitter } from 'events';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as qrcode from 'qrcode';
+import type * as EventBufferModule from '@whiskeysockets/baileys/lib/Utils/event-buffer.js';
+import type { ILogger } from '@whiskeysockets/baileys/lib/Utils/logger.js';
+
+/**
+ * Baileys rc14's real makeEventBuffer (ESM), loaded through Node's own module loader: it drops
+ * lidPnMappings when consolidating buffered messaging-history.set events (lib/Utils/event-buffer.js:544-556).
+ * Baileys does not export the buffered emitter's type name, hence ReturnType.
+ */
+function realEventBuffer(): ReturnType<typeof EventBufferModule.makeEventBuffer> {
+  const nodeModule = process.getBuiltinModule('module') as unknown as {
+    _load: (request: string, parent: unknown, isMain: boolean) => unknown;
+  };
+  const { makeEventBuffer } = nodeModule._load(
+    path.resolve(__dirname, '../../../node_modules/@whiskeysockets/baileys/lib/Utils/event-buffer.js'),
+    null,
+    false,
+  ) as typeof EventBufferModule;
+  const noopLogger: ILogger = {
+    level: 'silent',
+    trace: jest.fn(),
+    debug: jest.fn(),
+    info: jest.fn(),
+    warn: jest.fn(),
+    error: jest.fn(),
+    child: () => noopLogger,
+  };
+  return makeEventBuffer(noopLogger);
+}
 
 jest.mock('../../common/media/load-remote-media', () => ({
   loadRemoteMediaBuffer: jest.fn(),
@@ -2551,30 +2579,7 @@ describe('BaileysAdapter inbound fan-out', () => {
   });
 
   it('preserves chatIdAlt and authorAlt when messaging-history.set passes through the real Baileys event buffer', async () => {
-    // Load Baileys rc14's real makeEventBuffer (ESM) via Node's native module loader — it drops
-    // lidPnMappings when consolidating buffered messaging-history.set events (lib/Utils/event-buffer.js:544-556).
-    const nodeModule = process.getBuiltinModule('module') as typeof import('module') & {
-      _load: (request: string, parent: unknown, isMain: boolean) => unknown;
-    };
-    const eventBufferPath = path.resolve(
-      __dirname,
-      '../../../node_modules/@whiskeysockets/baileys/lib/Utils/event-buffer.js',
-    );
-    const { makeEventBuffer } = nodeModule._load(
-      eventBufferPath,
-      null,
-      false,
-    ) as typeof import('@whiskeysockets/baileys/lib/Utils/event-buffer.js');
-    const noopLogger = {
-      level: 'silent',
-      trace: jest.fn(),
-      debug: jest.fn(),
-      info: jest.fn(),
-      warn: jest.fn(),
-      error: jest.fn(),
-      child: () => noopLogger,
-    };
-    const realEv = makeEventBuffer(noopLogger);
+    const realEv = realEventBuffer();
     const baileys = jest.requireMock<{ default: jest.Mock }>('@whiskeysockets/baileys');
     baileys.default.mockReturnValueOnce({ ...fakeSock, ev: realEv });
 
@@ -2622,6 +2627,59 @@ describe('BaileysAdapter inbound fan-out', () => {
       expect(dm.chatIdAlt).toBe('999888777666@lid');
       expect(grp.author).toBe('628222000222@c.us');
       expect(grp.authorAlt).toBe('555444333222@lid');
+    } finally {
+      realEv.destroy();
+    }
+  });
+
+  it('keeps a mapping learned while history was buffered over the older history pair', async () => {
+    const realEv = realEventBuffer();
+    const baileys = jest.requireMock<{ default: jest.Mock }>('@whiskeysockets/baileys');
+    baileys.default.mockReturnValueOnce({ ...fakeSock, ev: realEv });
+
+    const onHistoryMessages = jest.fn<void, [IncomingMessage[]]>();
+    const onMessage = jest.fn<void, [IncomingMessage]>();
+    const adapter = newAdapter();
+    try {
+      await adapter.initialize({ onHistoryMessages, onMessage });
+      realEv.buffer();
+      realEv.emit('messaging-history.set', {
+        chats: [],
+        contacts: [],
+        messages: [
+          {
+            key: { id: 'OLD-DM', remoteJid: '999888777666@lid', fromMe: false },
+            message: { conversation: 'from history' },
+            messageTimestamp: 1700000001,
+          },
+        ],
+        lidPnMappings: [{ lid: '999888777666@lid', pn: '628111000111@s.whatsapp.net' }],
+        isLatest: true,
+      });
+      // Not a bufferable event: Baileys delivers it at once, before the history flush.
+      realEv.emit('lid-mapping.update', { lid: '999888777666@lid', pn: '628222000222@s.whatsapp.net' });
+      realEv.flush();
+      await new Promise(r => setImmediate(r));
+      await new Promise(r => setImmediate(r));
+
+      realEv.emit('messages.upsert', {
+        type: 'notify',
+        messages: [
+          {
+            key: { remoteJid: '999888777666@lid', fromMe: false, id: 'LIVE-DM' },
+            message: { conversation: 'live' },
+            messageTimestamp: Math.floor(Date.now() / 1000),
+          },
+        ],
+      });
+      await new Promise(r => setImmediate(r));
+
+      expect(onMessage).toHaveBeenCalledTimes(1);
+      expect(onMessage.mock.calls[0][0].chatId).toBe('628222000222@c.us');
+      // The backfill follows the current mapping and does not pair it with the stale number.
+      const [old] = onHistoryMessages.mock.calls[0][0];
+      expect(old.chatId).toBe('628222000222@c.us');
+      expect(old.chatIdAlt).toBeUndefined();
     } finally {
       realEv.destroy();
     }

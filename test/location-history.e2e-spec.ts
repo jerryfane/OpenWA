@@ -117,6 +117,7 @@ describe('Location history (e2e)', () => {
     const { session, key } = await fixture('location-backfill');
     const logger = await app.resolve(LoggerService);
     let persisted: Promise<void> | undefined;
+    // `satisfies` makes the compiler reject a key the host contract no longer has.
     const host = {
       loadLib: () =>
         Promise.resolve({
@@ -125,7 +126,7 @@ describe('Location history (e2e)', () => {
         }),
       recordMessage: jest.fn(),
       toNeutralJid: (jid: string) => jid.replace('@s.whatsapp.net', '@c.us'),
-      normalizedSelfJid: () => '15550000002@c.us',
+      selfIdentity: () => ({ jid: '15550000002@c.us' }),
       extractEphemeralDuration: () => undefined,
       getOnHistoryMessages: () => (messages: IncomingMessage[]) => {
         persisted = persistHistoryMessages(
@@ -137,8 +138,8 @@ describe('Location history (e2e)', () => {
           () => true,
         );
       },
-    } as unknown as BaileysHistoryHost;
-    await new BaileysHistory(host).captureHistoryMessages([
+    } satisfies Partial<Record<keyof BaileysHistoryHost, unknown>>;
+    await new BaileysHistory(host as unknown as BaileysHistoryHost).captureHistoryMessages([
       {
         key: { id: 'HISTORY-LOCATION', remoteJid: '15550000001@s.whatsapp.net', fromMe: false },
         messageTimestamp: Math.floor(Date.now() / 1000),
