@@ -198,6 +198,7 @@ export class BaileysAdapter implements IWhatsAppEngine {
       },
       extractPhone: id => this.extractPhone(id),
       addLidMappings: mappings => this.sessionStore.addLidMappings(mappings),
+      addHistoryLidMappings: mappings => this.sessionStore.addHistoryLidMappings(mappings),
       handleMessagesUpsert: event => this.events.handleMessagesUpsert(event),
       handleMessagesUpdate: updates => this.events.handleMessagesUpdate(updates),
       logContactEvent: (event, records) => this.events.logContactEvent(event, records),
