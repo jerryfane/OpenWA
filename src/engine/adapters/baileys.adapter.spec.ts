@@ -2622,11 +2622,12 @@ describe('BaileysAdapter inbound fan-out', () => {
       await new Promise(r => setImmediate(r));
 
       expect(onHistoryMessages).toHaveBeenCalledTimes(1);
+      // The pairs only resolve the alternates: nothing was stored, so the primary stays as sent.
       const [dm, grp] = onHistoryMessages.mock.calls[0][0];
-      expect(dm.chatId).toBe('628111000111@c.us');
-      expect(dm.chatIdAlt).toBe('999888777666@lid');
-      expect(grp.author).toBe('628222000222@c.us');
-      expect(grp.authorAlt).toBe('555444333222@lid');
+      expect(dm.chatId).toBe('999888777666@lid');
+      expect(dm.chatIdAlt).toBe('628111000111@c.us');
+      expect(grp.author).toBe('555444333222@lid');
+      expect(grp.authorAlt).toBe('628222000222@c.us');
     } finally {
       realEv.destroy();
     }
@@ -2680,6 +2681,65 @@ describe('BaileysAdapter inbound fan-out', () => {
       const [old] = onHistoryMessages.mock.calls[0][0];
       expect(old.chatId).toBe('628222000222@c.us');
       expect(old.chatIdAlt).toBeUndefined();
+    } finally {
+      realEv.destroy();
+    }
+  });
+
+  it('never stores identity mappings from buffered history pairs', async () => {
+    const realEv = realEventBuffer();
+    const baileys = jest.requireMock<{ default: jest.Mock }>('@whiskeysockets/baileys');
+    baileys.default.mockReturnValueOnce({ ...fakeSock, ev: realEv });
+
+    const onHistoryMessages = jest.fn<void, [IncomingMessage[]]>();
+    const onMessage = jest.fn<void, [IncomingMessage]>();
+    const adapter = newAdapter();
+    try {
+      await adapter.initialize({ onHistoryMessages, onMessage });
+      // The live mapping is known before the sync starts.
+      realEv.emit('lid-mapping.update', { lid: '999888777666@lid', pn: '628333000333@s.whatsapp.net' });
+      realEv.buffer();
+      for (const [id, pn] of [
+        ['CHUNK-1', '628111000111@s.whatsapp.net'],
+        ['CHUNK-2', '628222000222@s.whatsapp.net'],
+      ]) {
+        realEv.emit('messaging-history.set', {
+          chats: [],
+          contacts: [],
+          messages: [
+            {
+              key: { id, remoteJid: '999888777666@lid', fromMe: false },
+              message: { conversation: id },
+              messageTimestamp: 1700000001,
+            },
+          ],
+          lidPnMappings: [{ lid: '999888777666@lid', pn }],
+          isLatest: id === 'CHUNK-2',
+        });
+      }
+      realEv.flush();
+      await new Promise(r => setImmediate(r));
+      await new Promise(r => setImmediate(r));
+
+      realEv.emit('messages.upsert', {
+        type: 'notify',
+        messages: [
+          {
+            key: { remoteJid: '999888777666@lid', fromMe: false, id: 'LIVE-DM' },
+            message: { conversation: 'live' },
+            messageTimestamp: Math.floor(Date.now() / 1000),
+          },
+        ],
+      });
+      await new Promise(r => setImmediate(r));
+
+      expect(onMessage.mock.calls[0][0].chatId).toBe('628333000333@c.us');
+      const backfilled = onHistoryMessages.mock.calls.flatMap(c => c[0]);
+      expect(backfilled.map(m => m.id).sort()).toEqual(['CHUNK-1', 'CHUNK-2']);
+      for (const m of backfilled) {
+        expect(m.chatId).toBe('628333000333@c.us');
+        expect(m.chatIdAlt).toBeUndefined();
+      }
     } finally {
       realEv.destroy();
     }

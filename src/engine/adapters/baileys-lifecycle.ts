@@ -493,12 +493,13 @@ export class BaileysLifecycle {
     sock.ev.on('group.join-request', event => this.host.handleGroupJoinRequest(event));
     // Baileys rc14 buffers initial `messaging-history.set` via makeEventBuffer
     // (lib/Socket/chats.js:1082, lib/Utils/event-buffer.js:221-287,544-556) and drops
-    // `lidPnMappings` when consolidating buffered history sets. Catch the pairs as each set is
-    // emitted into the buffer: they are stored right then, in the order WhatsApp sent them, so a
-    // `lid-mapping.update` that arrives later (it is never buffered) still wins; and they are kept
-    // to resolve the backfill's alternate IDs when the consolidated set fires. Writing them at the
-    // flush instead would undo any newer mapping learned while history was buffered. Baileys'
-    // own LID store is not asked: `getLIDsForPNs` sends live USync queries for unknown numbers.
+    // `lidPnMappings` when consolidating buffered history sets. The pairs are caught as each set
+    // is emitted into the buffer and used ONLY as the backfill's lookup for alternate IDs: they are
+    // never written to the session's identity mappings. History is old by nature and its chunks,
+    // contacts and live `lid-mapping.update` events interleave in ways the buffer hides, so any
+    // write order chosen here can undo a newer mapping. The mappings therefore get exactly what the
+    // consolidated set carries, as before. Baileys' own LID store is not asked either:
+    // `getLIDsForPNs` sends live USync queries for unknown numbers.
     const bufferedLidPnMappings: { lid?: string; pn?: string }[] = [];
     if (typeof sock.ev.emit === 'function' && typeof sock.ev.isBuffering === 'function') {
       const originalEmit = sock.ev.emit.bind(sock.ev);
@@ -506,7 +507,6 @@ export class BaileysLifecycle {
         if (event === 'messaging-history.set' && sock.ev.isBuffering()) {
           const mappings = (evData as { lidPnMappings?: { lid?: string; pn?: string }[] } | undefined)?.lidPnMappings;
           if (mappings?.length) {
-            this.host.addLidMappings(mappings);
             bufferedLidPnMappings.push(...mappings);
           }
         }
@@ -530,8 +530,7 @@ export class BaileysLifecycle {
         })),
       );
       this.host.upsertChats(history.chats);
-      // Only the pairs that came with this set are stored here; buffered ones were stored when
-      // they were emitted and serve only as the backfill's lookup.
+      // Buffered pairs are lookup-only (see above): only the set's own pairs are stored.
       this.host.addLidMappings(history.lidPnMappings ?? []);
       const lidPnMappings = [...bufferedLidPnMappings.splice(0), ...(history.lidPnMappings ?? [])];
       void this.host.captureHistoryMessages(history.messages ?? [], lidPnMappings);
