@@ -1,5 +1,5 @@
 import type { IncomingMessage } from '../../engine/interfaces/whatsapp-engine.interface';
-import { normalizeForwardingMetadata } from '../../engine/adapters/message-mapper';
+import { normalizeForwardingMetadata } from '../../engine/forwarding-metadata';
 
 /**
  * Message types whose rows must show a media placeholder even when the payload carried none.

@@ -2550,6 +2550,83 @@ describe('BaileysAdapter inbound fan-out', () => {
     expect(onMessage).not.toHaveBeenCalled();
   });
 
+  it('preserves chatIdAlt and authorAlt when messaging-history.set passes through the real Baileys event buffer', async () => {
+    // Load Baileys rc14's real makeEventBuffer (ESM) via Node's native module loader — it drops
+    // lidPnMappings when consolidating buffered messaging-history.set events (lib/Utils/event-buffer.js:544-556).
+    const nodeModule = process.getBuiltinModule('module') as typeof import('module') & {
+      _load: (request: string, parent: unknown, isMain: boolean) => unknown;
+    };
+    const eventBufferPath = path.resolve(
+      __dirname,
+      '../../../node_modules/@whiskeysockets/baileys/lib/Utils/event-buffer.js',
+    );
+    const { makeEventBuffer } = nodeModule._load(
+      eventBufferPath,
+      null,
+      false,
+    ) as typeof import('@whiskeysockets/baileys/lib/Utils/event-buffer.js');
+    const noopLogger = {
+      level: 'silent',
+      trace: jest.fn(),
+      debug: jest.fn(),
+      info: jest.fn(),
+      warn: jest.fn(),
+      error: jest.fn(),
+      child: () => noopLogger,
+    };
+    const realEv = makeEventBuffer(noopLogger);
+    const baileys = jest.requireMock<{ default: jest.Mock }>('@whiskeysockets/baileys');
+    baileys.default.mockReturnValueOnce({ ...fakeSock, ev: realEv });
+
+    const onHistoryMessages = jest.fn<void, [IncomingMessage[]]>();
+    const adapter = newAdapter();
+    try {
+      await adapter.initialize({ onHistoryMessages });
+
+      // Simulate Baileys' AwaitingInitialSync buffering (lib/Socket/chats.js:1082).
+      realEv.buffer();
+      realEv.emit('messaging-history.set', {
+        chats: [],
+        contacts: [],
+        messages: [
+          {
+            key: { id: 'BUF-DM', remoteJid: '999888777666@lid', fromMe: false },
+            message: { conversation: 'buffered dm' },
+            messageTimestamp: 1700000001,
+          },
+          {
+            key: {
+              id: 'BUF-GRP',
+              remoteJid: '120363000000000000@g.us',
+              participant: '555444333222@lid',
+              fromMe: false,
+            },
+            message: { conversation: 'buffered group' },
+            messageTimestamp: 1700000002,
+          },
+        ],
+        lidPnMappings: [
+          { lid: '999888777666@lid', pn: '628111000111@s.whatsapp.net' },
+          { lid: '555444333222@lid', pn: '628222000222@s.whatsapp.net' },
+        ],
+        isLatest: true,
+      });
+      realEv.flush();
+
+      await new Promise(r => setImmediate(r));
+      await new Promise(r => setImmediate(r));
+
+      expect(onHistoryMessages).toHaveBeenCalledTimes(1);
+      const [dm, grp] = onHistoryMessages.mock.calls[0][0];
+      expect(dm.chatId).toBe('628111000111@c.us');
+      expect(dm.chatIdAlt).toBe('999888777666@lid');
+      expect(grp.author).toBe('628222000222@c.us');
+      expect(grp.authorAlt).toBe('555444333222@lid');
+    } finally {
+      realEv.destroy();
+    }
+  });
+
   it('still processes an append upsert timestamped after this connection opened (reconnect edge case, #703)', async () => {
     // Baileys can tag a genuinely new message 'append' when it arrives in the same window as a
     // reconnect's state-sync handshake; only the message's own timestamp vs. connectedAt should

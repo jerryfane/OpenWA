@@ -235,19 +235,25 @@ describe('captureHistoryMessages', () => {
       selfJid?: string;
       selfLid?: string;
       lidToPhone?: Record<string, string>;
+      loadLib?: BaileysHistoryHost['loadLib'];
     } = {},
   ) {
     const captured: IncomingMessage[][] = [];
     const lidToPhone = opts.lidToPhone ?? {};
-    const socket = {
-      user: {
-        id: opts.selfJid ?? '628000000000:1@s.whatsapp.net',
-        lid: opts.selfLid ?? '777666555444:2@lid',
-      },
-    } as unknown as WASocket;
+    const getSocket = jest.fn(() => {
+      throw new Error('captureHistoryMessages must not call throwing getSocket()');
+    });
+    const selfIdentity = jest.fn(() => ({
+      jid: opts.selfJid ?? '628000000000@c.us',
+      lid: opts.selfLid ?? '777666555444:2@lid',
+    }));
+    const defaultLoadLib: BaileysHistoryHost['loadLib'] = () =>
+      Promise.resolve({
+        normalizeMessageContent: (m: unknown) => m,
+        getContentType: (m: Record<string, unknown>) => Object.keys(m)[0],
+      } as unknown as Awaited<ReturnType<BaileysHistoryHost['loadLib']>>);
     const host: BaileysHistoryHost = {
-      getSocket: () => socket,
-      getSocketOrNull: () => socket,
+      getSocket,
       logger: {
         warn: jest.fn(),
         debug: jest.fn(),
@@ -264,12 +270,8 @@ describe('captureHistoryMessages', () => {
         }
         return jid;
       },
-      normalizedSelfJid: () => '628000000000@c.us',
-      loadLib: () =>
-        Promise.resolve({
-          normalizeMessageContent: (m: unknown) => m,
-          getContentType: (m: Record<string, unknown>) => Object.keys(m)[0],
-        } as unknown as Awaited<ReturnType<BaileysHistoryHost['loadLib']>>),
+      selfIdentity,
+      loadLib: opts.loadLib ?? defaultLoadLib,
       recordMessage: jest.fn(),
       upsertContacts: jest.fn(),
       upsertChats: jest.fn(),
@@ -277,7 +279,7 @@ describe('captureHistoryMessages', () => {
       extractEphemeralDuration: jest.fn(() => undefined),
       getOnHistoryMessages: () => msgs => captured.push(msgs),
     };
-    return { history: new BaileysHistory(host), captured };
+    return { history: new BaileysHistory(host), captured, selfIdentity, getSocket };
   }
 
   it('populates chatIdAlt on DMs and authorAlt on groups from explicit HistorySync lidPnMappings', async () => {
@@ -399,5 +401,126 @@ describe('captureHistoryMessages', () => {
     expect(qPeer.quotedMessage).toEqual({ id: 'ORIG-3', body: 'peer msg', fromMe: false });
     expect(qPeer.isForwarded).toBe(true);
     expect(qPeer.forwardingScore).toBe(2);
+  });
+
+  it('snapshots mappings before awaiting loadLib so overlapping chunks with rebound LIDs never publish a phone as another phone alias', async () => {
+    const lidToPhone: Record<string, string> = {
+      '999888777666@lid': '628111000111@c.us',
+    };
+    const fakeLib = {
+      normalizeMessageContent: (m: unknown) => m,
+      getContentType: (m: Record<string, unknown>) => Object.keys(m)[0],
+    } as unknown as Awaited<ReturnType<BaileysHistoryHost['loadLib']>>;
+    let releaseFirstChunk!: () => void;
+    let loadCalls = 0;
+    const { history: h, captured } = historyForCapture({
+      lidToPhone,
+      loadLib: () => {
+        loadCalls += 1;
+        if (loadCalls === 1) {
+          return new Promise(resolve => {
+            releaseFirstChunk = () => resolve(fakeLib);
+          });
+        }
+        return Promise.resolve(fakeLib);
+      },
+    });
+
+    const chunk1 = [
+      {
+        key: { id: 'H-OVERLAP-1', remoteJid: '999888777666@lid', fromMe: false },
+        messageTimestamp: 1_700_000_020,
+        message: { conversation: 'chunk 1' },
+      },
+    ] as unknown as WAMessage[];
+    const chunk2 = [
+      {
+        key: { id: 'H-OVERLAP-2', remoteJid: '999888777666@lid', fromMe: false },
+        messageTimestamp: 1_700_000_021,
+        message: { conversation: 'chunk 2' },
+      },
+    ] as unknown as WAMessage[];
+
+    // Chunk 1 starts while 999888777666@lid -> 628111000111@c.us and pauses at loadLib().
+    const p1 = h.captureHistoryMessages(chunk1, [{ lid: '999888777666@lid', pn: '628111000111@s.whatsapp.net' }]);
+    // Before chunk 1 resumes, chunk 2 rebinds the same LID in mutable session state to a second phone.
+    lidToPhone['999888777666@lid'] = '628222000222@c.us';
+    await h.captureHistoryMessages(chunk2, [{ lid: '999888777666@lid', pn: '628222000222@s.whatsapp.net' }]);
+    releaseFirstChunk();
+    await p1;
+
+    const all = captured.flat();
+    const m1 = all.find(m => m.id === 'H-OVERLAP-1');
+    const m2 = all.find(m => m.id === 'H-OVERLAP-2');
+    expect(m1?.chatId).toBe('628111000111@c.us');
+    expect(m1?.chatIdAlt).toBe('999888777666@lid');
+    expect(m2?.chatId).toBe('628222000222@c.us');
+    expect(m2?.chatIdAlt).toBe('999888777666@lid');
+    // Neither row may ever publish a phone number as another phone number's alias.
+    for (const m of [m1, m2]) {
+      expect(m?.chatIdAlt?.endsWith('@c.us')).not.toBe(true);
+    }
+  });
+
+  it('preserves quotedMessage with fromMe on contact-reply backfill (ContactMessage)', async () => {
+    const { history: h, captured } = historyForCapture({
+      selfJid: '628000000000@c.us',
+      selfLid: '777666555444:2@lid',
+    });
+
+    const messages = [
+      {
+        key: { id: 'H-CONTACT-REPLY', remoteJid: '628111000111@s.whatsapp.net', fromMe: false },
+        messageTimestamp: 1_700_000_030,
+        message: {
+          contactMessage: {
+            displayName: 'Alice',
+            vcard: 'BEGIN:VCARD\nVERSION:3.0\nFN:Alice\nEND:VCARD',
+            contextInfo: {
+              stanzaId: 'ORIG-CONTACT-1',
+              participant: '628000000000@s.whatsapp.net',
+              quotedMessage: { conversation: 'share Alice card' },
+            },
+          },
+        },
+      },
+    ] as unknown as WAMessage[];
+
+    await h.captureHistoryMessages(messages);
+
+    expect(captured).toHaveLength(1);
+    const [contactReply] = captured[0];
+    expect(contactReply.type).toBe('contact');
+    expect(contactReply.quotedMessage).toEqual({
+      id: 'ORIG-CONTACT-1',
+      body: 'share Alice card',
+      fromMe: true,
+    });
+  });
+
+  it('snapshots selfIdentity once per batch without touching the throwing getSocket getter', async () => {
+    const { history: h, selfIdentity, getSocket } = historyForCapture();
+    const messages = [
+      {
+        key: { id: 'H-BATCH-1', remoteJid: '628111000111@s.whatsapp.net', fromMe: false },
+        messageTimestamp: 1_700_000_040,
+        message: { conversation: 'one' },
+      },
+      {
+        key: { id: 'H-BATCH-2', remoteJid: '628111000111@s.whatsapp.net', fromMe: true },
+        messageTimestamp: 1_700_000_041,
+        message: { conversation: 'two' },
+      },
+      {
+        key: { id: 'H-BATCH-3', remoteJid: '628111000111@s.whatsapp.net', fromMe: false },
+        messageTimestamp: 1_700_000_042,
+        message: { conversation: 'three' },
+      },
+    ] as unknown as WAMessage[];
+
+    await h.captureHistoryMessages(messages);
+
+    expect(selfIdentity).toHaveBeenCalledTimes(1);
+    expect(getSocket).not.toHaveBeenCalled();
   });
 });

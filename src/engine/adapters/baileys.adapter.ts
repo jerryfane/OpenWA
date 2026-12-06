@@ -134,6 +134,10 @@ export class BaileysAdapter implements IWhatsAppEngine {
       logger: this.logger,
       toNeutralJid: jid => this.sessionStore.toNeutralJid(jid),
       normalizedSelfJid: () => this.normalizedSelfJid(),
+      selfIdentity: () => ({
+        jid: this.normalizedSelfJid(),
+        lid: this.sock?.user?.lid ?? undefined,
+      }),
       loadLib: () => this.loadLib(),
       getFetchDispatcher: () => this.lifecycle.fetchDispatcher(),
       sessionProxyUrl: () => this.config.proxyUrl,
