@@ -816,8 +816,8 @@ describe('LidMappingStoreService.fillIfAbsent (real SQLite table)', () => {
     expect(store.lidsForPhone('628111')).toEqual(['111']);
   });
 
-  it('runs fills one at a time, so a fill sees the previous one commit', async () => {
-    const store = await coldStore();
+  /** Hold the next raw query (the fill's statement) until the returned release is called. */
+  const holdNextQuery = (): { query: jest.SpyInstance; release: () => void } => {
     const query = jest.spyOn(ds.getRepository(LidMapping), 'query');
     let release!: () => void;
     const gate = new Promise<void>(r => (release = r));
@@ -825,6 +825,12 @@ describe('LidMappingStoreService.fillIfAbsent (real SQLite table)', () => {
       await gate;
       return ds.query(sql, params);
     });
+    return { query, release };
+  };
+
+  it('runs fills one at a time, so a fill sees the previous one commit', async () => {
+    const store = await coldStore();
+    const { query, release } = holdNextQuery();
     const first = store.fillIfAbsent('111', '628111');
     const second = store.fillIfAbsent('222', '628111');
     await new Promise(r => setImmediate(r));
@@ -832,6 +838,33 @@ describe('LidMappingStoreService.fillIfAbsent (real SQLite table)', () => {
     release();
     expect([await first, await second]).toEqual([true, false]);
     expect(await rows()).toEqual([{ lid: '111', phone: '628111' }]);
+  });
+
+  it('writes a live mapping made during a fill after the fill', async () => {
+    const store = await coldStore();
+    const upsert = jest.spyOn(ds.getRepository(LidMapping), 'upsert');
+    const { release } = holdNextQuery();
+    const fill = store.fillIfAbsent('111', '628111');
+    await new Promise(r => setImmediate(r));
+    const live = store.remember('222', '628111', 'sess-1');
+    await new Promise(r => setImmediate(r));
+    expect(upsert).not.toHaveBeenCalled();
+    release();
+    await Promise.all([fill, live]);
+    expect(upsert).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a live negative that arrives while a fill for the same lid is in flight', async () => {
+    const store = await coldStore();
+    const { release } = holdNextQuery();
+    const fill = store.fillIfAbsent('111', '628111');
+    await new Promise(r => setImmediate(r));
+    const live = store.remember('111', null, 'sess-1');
+    release();
+    expect(await fill).toBe(false);
+    await live;
+    expect(store.getCached('111')).toBeNull();
+    expect(await rows()).toEqual([{ lid: '111', phone: null }]);
   });
 
   it('stores nothing, and does not throw, when the table cannot be written', async () => {

@@ -111,8 +111,14 @@ export class LidMappingStoreService implements LidMappingStore, OnModuleInit {
    * write committed, so whatever it answers predates the mapping this process now holds.
    */
   private readonly racedLookups = new Set<string>();
-  /** The last fill in line; {@link fillIfAbsent} chains onto it. Never rejects. */
+  /**
+   * The last history fill in line ({@link fillIfAbsent}); fills reach the table one at a time.
+   * While any is in line ({@link fillsInLine}), a live write ({@link remember}) waits behind it, so
+   * it lands after the fill rather than between the fill's phone check and its insert. Live writes
+   * with no fill in line go straight to the table, as before. Never rejects.
+   */
   private fillQueue: Promise<unknown> = Promise.resolve();
+  private fillsInLine = 0;
   // 0 = unbounded (legacy behaviour). Every other long-lived map in the engine surface is bounded, so
   // the default is finite; the env override exists for operators who explicitly want the old behaviour.
   private readonly maxCachedLids: number;
@@ -287,7 +293,9 @@ export class LidMappingStoreService implements LidMappingStore, OnModuleInit {
     this.unsettledWrites.set(lid, (this.unsettledWrites.get(lid) ?? 0) + 1);
     if (this.pendingLookups.has(lid)) this.racedLookups.add(lid);
     try {
-      await this.repo.upsert({ lid, phone, sessionId: sessionId ?? null, updatedAt: new Date() }, ['lid']);
+      const upsert = () =>
+        this.repo.upsert({ lid, phone, sessionId: sessionId ?? null, updatedAt: new Date() }, ['lid']);
+      await (this.fillsInLine ? this.fillQueue.then(upsert) : upsert());
     } catch (err) {
       this.logger.warn(
         `Failed to persist lid->phone mapping for ${lid}: ${err instanceof Error ? err.message : String(err)}`,
@@ -308,13 +316,17 @@ export class LidMappingStoreService implements LidMappingStore, OnModuleInit {
    * blocks it before the query and again before indexing, so a live `remember()` that overlaps wins.
    * Any error stores nothing.
    *
-   * Fills run one at a time ({@link fillQueue}). The phone check is not a constraint (one phone can
-   * legitimately have several lids from live updates), so on Postgres two concurrent statements
-   * could each miss the other's uncommitted row; in sequence, each one sees the last one's commit.
-   * Fills from separate gateway processes sharing one Postgres database are not serialized.
+   * Fills run one at a time, and a live write made while one is in line lands after it
+   * ({@link fillQueue}). The phone check is not a constraint (one phone can legitimately have
+   * several lids from live updates), so on Postgres a statement could otherwise miss another's
+   * uncommitted row. A live write for the same lid stays unsettled until it lands, so the fill does
+   * not index over it; a live write already in flight when the fill starts is caught by the cache
+   * check. Writes from separate gateway processes sharing one Postgres database are not serialized;
+   * that topology is unsupported (docs/13-horizontal-scaling.md).
    */
   fillIfAbsent(lid: string, phone: string, sessionId?: string): Promise<boolean> {
-    const fill = this.fillQueue.then(() => this.fillNow(lid, phone, sessionId));
+    this.fillsInLine++;
+    const fill = this.fillQueue.then(() => this.fillNow(lid, phone, sessionId)).finally(() => this.fillsInLine--);
     this.fillQueue = fill;
     return fill;
   }
