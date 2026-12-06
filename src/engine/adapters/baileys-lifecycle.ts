@@ -491,6 +491,26 @@ export class BaileysLifecycle {
     sock.ev.on('groups.update', updates => this.host.handleGroupsUpdate(updates));
     sock.ev.on('groups.upsert', groups => this.host.handleGroupsUpsert(groups));
     sock.ev.on('group.join-request', event => this.host.handleGroupJoinRequest(event));
+    // Baileys rc14 buffers initial `messaging-history.set` via makeEventBuffer
+    // (lib/Socket/chats.js:1082, lib/Utils/event-buffer.js:221-287,544-556) and drops
+    // `lidPnMappings` when consolidating buffered history sets. Carry those pairs past the buffer
+    // by intercepting `sock.ev.emit` while buffering and draining them when the consolidated
+    // `messaging-history.set` fires, rather than querying `signalRepository.lidMapping` (whose
+    // `getLIDsForPNs` triggers live USync network requests for unmapped PNs and loses batch
+    // ambiguity detection).
+    const bufferedLidPnMappings: { lid?: string; pn?: string }[] = [];
+    if (typeof sock.ev.emit === 'function' && typeof sock.ev.isBuffering === 'function') {
+      const originalEmit = sock.ev.emit.bind(sock.ev);
+      sock.ev.emit = (event, evData) => {
+        if (event === 'messaging-history.set' && sock.ev.isBuffering()) {
+          const mappings = (evData as { lidPnMappings?: { lid?: string; pn?: string }[] } | undefined)?.lidPnMappings;
+          if (mappings?.length) {
+            bufferedLidPnMappings.push(...mappings);
+          }
+        }
+        return originalEmit(event, evData);
+      };
+    }
     sock.ev.on('messaging-history.set', history => {
       // A chunk still arriving means the pull could be absorbed into the next one: wait again.
       if (this.addressbookTimer) {
@@ -508,8 +528,11 @@ export class BaileysLifecycle {
         })),
       );
       this.host.upsertChats(history.chats);
-      this.host.addLidMappings(history.lidPnMappings ?? []);
-      void this.host.captureHistoryMessages(history.messages ?? [], history.lidPnMappings ?? []);
+      const lidPnMappings = bufferedLidPnMappings.length
+        ? [...bufferedLidPnMappings.splice(0), ...(history.lidPnMappings ?? [])]
+        : (history.lidPnMappings ?? []);
+      this.host.addLidMappings(lidPnMappings);
+      void this.host.captureHistoryMessages(history.messages ?? [], lidPnMappings);
       this.host.logger.debug('History sync received', {
         action: 'baileys_history_set',
         sessionId: this.host.config.sessionId,
@@ -521,7 +544,7 @@ export class BaileysLifecycle {
         contacts: history.contacts?.length ?? 0,
         namedContacts: history.contacts?.filter(c => c.name || c.notify).length ?? 0,
         lidContacts: history.contacts?.filter(c => c.lid).length ?? 0,
-        lidPnMappings: history.lidPnMappings?.length ?? 0,
+        lidPnMappings: lidPnMappings.length,
       });
     });
     // WhatsApp pushes this when a lid<->phone mapping is learned (renamed from the pre-v7

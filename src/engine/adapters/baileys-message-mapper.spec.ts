@@ -382,7 +382,7 @@ describe('extractBaileysContext (quoted body shares the live body extractor)', (
   it('extracts forwarding metadata from fallback content carriers like contactMessage', () => {
     const ctx = extractBaileysContext({
       contactMessage: { contextInfo: { isForwarded: true, forwardingScore: 1 } },
-    } as BaileysContextContent);
+    });
     expect(ctx.isForwarded).toBe(true);
     expect(ctx.forwardingScore).toBe(1);
   });
@@ -1446,6 +1446,36 @@ describe('buildIncomingMessageFromBaileys (chatIdAlt and authorAlt)', () => {
       expect('authorAlt' in group).toBe(false);
     }
   });
+
+  it('omits chatIdAlt and authorAlt when canonical primary is outside the supplied pair or same kind', () => {
+    // Rebound LID: rawPrimary is 999888777666@lid, rawAlt is 628111000111@s.whatsapp.net,
+    // but normalizeJid resolved the LID to a different phone 628222000222@c.us.
+    const reboundNormalizer = (jid: string): string =>
+      jid.startsWith('999888777666') ? '628222000222@c.us' : toNeutral(jid);
+    const dm = buildIncomingMessageFromBaileys(
+      {
+        ...baseFields,
+        remoteJid: '999888777666@lid',
+        remoteJidAlt: '628111000111@s.whatsapp.net',
+      },
+      reboundNormalizer,
+    );
+    expect(dm.chatId).toBe('628222000222@c.us');
+    expect(dm.chatIdAlt).toBeUndefined();
+    expect('chatIdAlt' in dm).toBe(false);
+
+    // Same-kind phone pair must never publish one phone as another phone's alias.
+    const twoPhones = buildIncomingMessageFromBaileys(
+      {
+        ...baseFields,
+        remoteJid: '628111000111@s.whatsapp.net',
+        remoteJidAlt: '628222000222@s.whatsapp.net',
+      },
+      toNeutral,
+    );
+    expect(twoPhones.chatIdAlt).toBeUndefined();
+    expect('chatIdAlt' in twoPhones).toBe(false);
+  });
 });
 
 describe('extractBaileysHistoryContext', () => {
@@ -1490,5 +1520,29 @@ describe('extractBaileysHistoryContext', () => {
     expect('mentionedJids' in result).toBe(false);
     expect('backgroundArgb' in result).toBe(false);
     expect('font' in result).toBe(false);
+  });
+
+  it('extracts quotedMessage with fromMe from contactMessage without requiring a fixed carrier list', () => {
+    const result = extractBaileysHistoryContext(
+      {
+        contactMessage: {
+          contextInfo: {
+            stanzaId: 'Q-CONTACT-1',
+            participant: '628000000000:2@s.whatsapp.net',
+            quotedMessage: { conversation: 'who is that?' },
+          },
+        },
+      },
+      { jid: '628000000000@c.us', lid: '999888777666@lid' },
+      'contactMessage',
+    );
+
+    expect(result).toEqual({
+      quotedMessage: {
+        id: 'Q-CONTACT-1',
+        body: 'who is that?',
+        fromMe: true,
+      },
+    });
   });
 });

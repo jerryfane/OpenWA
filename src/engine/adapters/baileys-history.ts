@@ -26,11 +26,10 @@ import { type createLogger } from '../../common/services/logger.service';
 export interface BaileysHistoryHost {
   /** Socket handle for the post-connect hydration calls (fired on connection 'open'). */
   getSocket(): WASocket;
-  /** Non-throwing socket accessor so history quote mapping can read the session's own LID. */
-  getSocketOrNull?(): WASocket | null;
   readonly logger: ReturnType<typeof createLogger>;
   toNeutralJid(jid: string): string;
-  normalizedSelfJid(): string;
+  /** Non-throwing accessor for the session's own identity pair (phone JID + optional LID). */
+  selfIdentity(): { jid: string; lid?: string };
   /** Lazily loaded @whiskeysockets/baileys module (ESM-only; loaded on first connect, not at boot). */
   loadLib(): Promise<typeof BaileysLib>;
   /** Seed the chat's last-message preview + sort time from a history/live message. */
@@ -110,8 +109,13 @@ export class BaileysHistory {
     if (!messages.length) {
       return;
     }
-    const b = await this.host.loadLib();
+    // Snapshot both the alternate lookup, primary JID resolutions, and self identity BEFORE
+    // awaiting loadLib(), so an overlapping later history chunk that rebinds a LID in the mutable
+    // session store cannot split primary vs alternate IDs for messages in this batch.
     const lookupAlt = buildSyncAltLookup(lidPnMappings);
+    const selfIds = this.host.selfIdentity();
+    const normalizeJid = this.snapshotNormalizer(messages, selfIds.jid);
+    const b = await this.host.loadLib();
     const nameUpdates: { id: string; notify: string }[] = [];
     const mapped: IncomingMessage[] = [];
     for (const msg of messages) {
@@ -124,7 +128,7 @@ export class BaileysHistory {
       // Seed the chat's last-message preview + sort time (newest wins); else history-only chats
       // would read "No messages yet".
       this.host.recordMessage(msg);
-      const incoming = this.mapHistoryMessage(b, msg, lookupAlt);
+      const incoming = this.mapHistoryMessage(b, msg, lookupAlt, normalizeJid, selfIds);
       if (incoming) {
         mapped.push(incoming);
       }
@@ -135,6 +139,25 @@ export class BaileysHistory {
     if (mapped.length) {
       this.host.getOnHistoryMessages()?.(mapped);
     }
+  }
+
+  private snapshotNormalizer(messages: WAMessage[], selfJid: string): (jid: string) => string {
+    const resolved = new Map<string, string>();
+    const capture = (jid: string | null | undefined): void => {
+      if (jid && !resolved.has(jid)) {
+        resolved.set(jid, this.host.toNeutralJid(jid));
+      }
+    };
+    capture(selfJid);
+    for (const msg of messages) {
+      const remoteJid = msg.key?.remoteJid;
+      if (!remoteJid) {
+        continue;
+      }
+      capture(baileysChatJid(remoteJid, msg.key.participant, msg.key.fromMe === true));
+      capture(msg.key.participant);
+    }
+    return jid => resolved.get(jid) ?? this.host.toNeutralJid(jid);
   }
 
   /**
@@ -237,17 +260,6 @@ export class BaileysHistory {
     });
   }
 
-  private selfLid(): string | undefined {
-    if (this.host.getSocketOrNull) {
-      return this.host.getSocketOrNull()?.user?.lid ?? undefined;
-    }
-    try {
-      return this.host.getSocket()?.user?.lid ?? undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
   /**
    * Media-free WAMessage -> IncomingMessage map for bulk history (downloading media for thousands of
    * messages would be ruinous; the type is kept, the payload dropped). Returns null for protocol /
@@ -258,6 +270,8 @@ export class BaileysHistory {
     b: typeof BaileysLib,
     msg: WAMessage,
     lookupAlt: (jid: string | null | undefined) => string | undefined,
+    normalizeJid: (jid: string) => string,
+    selfIds: { jid: string; lid?: string },
   ): IncomingMessage | null {
     const raw = msg.message;
     if (!raw || !msg.key?.remoteJid || !msg.key.id) {
@@ -279,10 +293,7 @@ export class BaileysHistory {
       return null;
     }
     const body = extractBaileysBody(content);
-    const context = extractBaileysHistoryContext(content, {
-      jid: this.host.normalizedSelfJid(),
-      lid: this.selfLid(),
-    });
+    const context = extractBaileysHistoryContext(content, selfIds, contentType);
     const commerce = extractBaileysCommerce(content, contentType);
     const button = extractBaileysButtonReply(content, contentType);
     const buttons = extractBaileysButtons(content, contentType);
@@ -301,7 +312,7 @@ export class BaileysHistory {
         isPtt: content.audioMessage?.ptt === true,
         timestamp: toUnixSeconds(msg.messageTimestamp),
         pushName: msg.pushName ?? undefined,
-        selfJid: this.host.normalizedSelfJid(),
+        selfJid: selfIds.jid,
         // Same commerce mapping as the live path, so a whole-catalog share is `unknown` on both.
         order: commerce.order,
         product: commerce.product,
@@ -317,7 +328,7 @@ export class BaileysHistory {
         isForwarded: context.isForwarded,
         forwardingScore: context.forwardingScore,
       },
-      jid => this.host.toNeutralJid(jid),
+      normalizeJid,
     );
   }
 }

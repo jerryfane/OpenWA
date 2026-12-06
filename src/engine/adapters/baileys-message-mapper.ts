@@ -1,6 +1,6 @@
 import { DeliveryStatus, IncomingMessage, MessageType } from '../interfaces/whatsapp-engine.interface';
 import { chatKind, isIndividualWid, parseWaId, toNeutralJid } from '../identity/wa-id';
-import { type ForwardingMetadata, normalizeForwardingMetadata } from './message-mapper';
+import { type ForwardingMetadata, normalizeForwardingMetadata } from '../forwarding-metadata';
 
 /**
  * Content types that change or annotate another message and carry nothing of their own: a poll vote,
@@ -825,6 +825,8 @@ export interface BaileysContextContent {
   templateButtonReplyMessage?: BaileysContextCarrier | null;
   listResponseMessage?: BaileysContextCarrier | null;
   interactiveResponseMessage?: BaileysContextCarrier | null;
+  contactMessage?: BaileysContextCarrier | null;
+  contactsArrayMessage?: BaileysContextCarrier | null;
 }
 
 /** Everything the context region of an inbound message yields — not just the quote. */
@@ -887,38 +889,42 @@ function resolveQuotedFromMe(
   return undefined;
 }
 
-function findPrimaryContextInfo(content: BaileysContextContent): BaileysContextCarrier['contextInfo'] | undefined {
-  const subForContext =
-    content.extendedTextMessage ??
-    content.imageMessage ??
-    content.videoMessage ??
-    content.ptvMessage ??
-    content.audioMessage ??
-    content.documentMessage ??
-    content.stickerMessage ??
-    content.locationMessage ??
-    content.buttonsResponseMessage ??
-    content.templateButtonReplyMessage ??
-    content.listResponseMessage ??
-    content.interactiveResponseMessage;
-  return subForContext?.contextInfo;
+/**
+ * Locate `contextInfo` on the actual normalized content node rather than a fixed carrier list, so
+ * replies on any proto content type that supports `ContextInfo` (including `contactMessage`,
+ * `contactsArrayMessage`, `liveLocationMessage`, `productMessage`, etc.) retain their quote and
+ * forwarding metadata. When `contentType` is supplied, reads that node directly first.
+ */
+function findContentContextInfo(
+  content: BaileysContextContent,
+  contentType?: string,
+): BaileysContextCarrier['contextInfo'] | undefined {
+  if (contentType) {
+    const direct = (content as Record<string, unknown>)[contentType];
+    const ci = direct && typeof direct === 'object' ? (direct as BaileysContextCarrier).contextInfo : undefined;
+    if (ci != null) {
+      return ci;
+    }
+  }
+  for (const node of Object.values(content)) {
+    if (node && typeof node === 'object') {
+      const ci = (node as BaileysContextCarrier).contextInfo;
+      if (ci != null) {
+        return ci;
+      }
+    }
+  }
+  return undefined;
 }
 
 /**
- * Extract normalized forwarding metadata from normalized Baileys content. Falls back across all
- * content nodes so forwarded contact cards / live locations / products etc. also surface their
- * forwarding metadata.
+ * Extract normalized forwarding metadata from normalized Baileys content.
  */
 export function extractBaileysForwarding(
   content: BaileysContextContent,
-  contextInfo: BaileysContextCarrier['contextInfo'] | undefined = findPrimaryContextInfo(content),
+  contextInfo: BaileysContextCarrier['contextInfo'] | undefined = findContentContextInfo(content),
 ): ForwardingMetadata {
-  const forwardInfo =
-    contextInfo ??
-    Object.values(content)
-      .map(node => (node as BaileysContextCarrier | null | undefined)?.contextInfo)
-      .find((ci): ci is NonNullable<BaileysContextCarrier['contextInfo']> => ci != null);
-  return normalizeForwardingMetadata(forwardInfo);
+  return normalizeForwardingMetadata(contextInfo);
 }
 
 function extractBaileysQuotedMessage(
@@ -948,8 +954,9 @@ function extractBaileysQuotedMessage(
 export function extractBaileysHistoryContext(
   content: BaileysContextContent,
   selfIds?: BaileysSelfIds,
+  contentType?: string,
 ): Pick<BaileysMessageContext, 'quotedMessage' | 'isForwarded' | 'forwardingScore'> {
-  const contextInfo = findPrimaryContextInfo(content);
+  const contextInfo = findContentContextInfo(content, contentType);
   const forwarding = extractBaileysForwarding(content, contextInfo);
   const quotedMessage = extractBaileysQuotedMessage(contextInfo, selfIds);
   return {
@@ -965,11 +972,15 @@ export function extractBaileysHistoryContext(
  * carries the `contextInfo`. The raw wrapper exposes none at top level, so both the quote and the
  * timer (`contextInfo.expiration`) would be missed if the raw content were passed here.
  */
-export function extractBaileysContext(content: BaileysContextContent, selfIds?: BaileysSelfIds): BaileysMessageContext {
+export function extractBaileysContext(
+  content: BaileysContextContent,
+  selfIds?: BaileysSelfIds,
+  contentType?: string,
+): BaileysMessageContext {
   // A text status's styling rides on the extended-text content (proto backgroundArgb/font) —
   // surface it so the store/viewer can render the story the way it was posted.
   const extText = content.extendedTextMessage;
-  const contextInfo = findPrimaryContextInfo(content);
+  const contextInfo = findContentContextInfo(content, contentType);
   const forwarding = extractBaileysForwarding(content, contextInfo);
   // WhatsApp stamps the timer on every message in a disappearing chat, a product, poll, contact card, live
   // location, order or event included, so any content node answers when the carriers above have none.
@@ -1112,21 +1123,27 @@ function resolveAltPersonJid(
   rawPrimary: string,
   rawAlt: string | null | undefined,
 ): string | undefined {
-  if (!rawAlt || !isIndividualWid(rawAlt)) {
+  if (!rawAlt || !isIndividualWid(rawAlt) || !isIndividualWid(rawPrimary)) {
     return undefined;
   }
   const emittedNeutral = toNeutralJid(emittedPrimary);
+  const neutralPrimary = toNeutralJid(rawPrimary.trim());
   const neutralAlt = toNeutralJid(rawAlt.trim());
-  if (neutralAlt !== emittedPrimary && neutralAlt !== emittedNeutral) {
-    return neutralAlt;
+  if (neutralPrimary === neutralAlt) {
+    return undefined;
   }
-  if (isIndividualWid(rawPrimary)) {
-    const neutralPrimary = toNeutralJid(rawPrimary.trim());
-    if (neutralPrimary !== emittedPrimary && neutralPrimary !== emittedNeutral) {
-      return neutralPrimary;
-    }
+  // An alternate must be the other side of the supplied (rawPrimary, rawAlt) pair AND have the
+  // opposite person-ID kind (phone <-> LID). If emittedPrimary was resolved outside the pair
+  // (e.g. a concurrent rebind), omit the alternate rather than publishing one phone as another's alias.
+  const counterpart =
+    emittedNeutral === neutralPrimary ? neutralAlt : emittedNeutral === neutralAlt ? neutralPrimary : undefined;
+  if (!counterpart) {
+    return undefined;
   }
-  return undefined;
+  if (parseWaId(emittedNeutral).kind === parseWaId(counterpart).kind) {
+    return undefined;
+  }
+  return counterpart;
 }
 
 /**

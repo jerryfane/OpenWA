@@ -9,7 +9,7 @@ import { EngineRegistry } from '../../engine/engine-registry.service';
 import { KeyedMutationQueue } from '../../common/utils/keyed-mutation-queue';
 import { SessionLidResolver } from './session-lid-resolver.service';
 import { buildMessageMetadata, storableWaMessageId } from './message-row.mapper';
-import { type ForwardingMetadata, normalizeForwardingMetadata } from '../../engine/adapters/message-mapper';
+import { type ForwardingMetadata, normalizeForwardingMetadata } from '../../engine/forwarding-metadata';
 import { MessageMutationProjector } from './message-mutation-projector';
 import { persistHistoryMessages } from './message-history-projector';
 import { isTransientDbError, isUniqueViolation } from '../../common/utils/db-errors';
