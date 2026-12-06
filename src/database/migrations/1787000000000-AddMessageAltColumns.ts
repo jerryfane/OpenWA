@@ -1,4 +1,5 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
+import { backfillMessageAltColumns } from '../message-alt-backfill';
 
 /**
  * Adds nullable `chatIdAlt` and `authorAlt` columns to `messages`, indexes `(sessionId, chatIdAlt)`,
@@ -10,8 +11,9 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
  * the global `lid_mappings` identity directory.
  *
  * `metadata` is `simple-json` (stored as `text` on both SQLite and PostgreSQL — see
- * `src/common/utils/column-types.ts`), so the Postgres backfill casts `metadata::jsonb` after
- * guarding for JSON-object text, while SQLite uses `json_valid`/`json_type`/`json_extract`.
+ * `src/common/utils/column-types.ts`), and valid application metadata can contain escaped NULs
+ * (`\u0000` inside a quoted body), which PostgreSQL's `::jsonb` cast rejects with SQLSTATE 22P05.
+ * The backfill therefore runs in TypeScript with `JSON.parse` on both dialects.
  *
  * NOTE: the column existence check avoids `queryRunner.getTable('messages')` — since the FTS
  * migration added the STORED generated column `body_ts`, loading that table's metadata on Postgres
@@ -45,58 +47,7 @@ export class AddMessageAltColumns1787000000000 implements MigrationInterface {
       await queryRunner.query(`ALTER TABLE "messages" ADD COLUMN "authorAlt" varchar NULL`);
     }
 
-    if (isPostgres) {
-      await queryRunner.query(`
-        UPDATE "messages"
-        SET
-          "chatIdAlt" = COALESCE(
-            "chatIdAlt",
-            CASE
-              WHEN jsonb_typeof("metadata"::jsonb -> 'chatIdAlt') = 'string'
-              THEN NULLIF("metadata"::jsonb ->> 'chatIdAlt', '')
-            END
-          ),
-          "authorAlt" = COALESCE(
-            "authorAlt",
-            CASE
-              WHEN jsonb_typeof("metadata"::jsonb -> 'authorAlt') = 'string'
-              THEN NULLIF("metadata"::jsonb ->> 'authorAlt', '')
-            END
-          )
-        WHERE "metadata" IS NOT NULL
-          AND ("chatIdAlt" IS NULL OR "authorAlt" IS NULL)
-          AND left(btrim("metadata"), 1) = '{'
-          AND (
-            "metadata" LIKE '%"chatIdAlt"%'
-            OR "metadata" LIKE '%"authorAlt"%'
-          )
-      `);
-    } else {
-      await queryRunner.query(`
-        UPDATE "messages"
-        SET
-          "chatIdAlt" = COALESCE(
-            "chatIdAlt",
-            CASE
-              WHEN json_valid("metadata") AND json_type("metadata", '$.chatIdAlt') = 'text'
-              THEN NULLIF(json_extract("metadata", '$.chatIdAlt'), '')
-            END
-          ),
-          "authorAlt" = COALESCE(
-            "authorAlt",
-            CASE
-              WHEN json_valid("metadata") AND json_type("metadata", '$.authorAlt') = 'text'
-              THEN NULLIF(json_extract("metadata", '$.authorAlt'), '')
-            END
-          )
-        WHERE "metadata" IS NOT NULL
-          AND ("chatIdAlt" IS NULL OR "authorAlt" IS NULL)
-          AND (
-            "metadata" LIKE '%"chatIdAlt"%'
-            OR "metadata" LIKE '%"authorAlt"%'
-          )
-      `);
-    }
+    await backfillMessageAltColumns(queryRunner);
 
     await queryRunner.query(
       `CREATE INDEX IF NOT EXISTS "IDX_messages_sessionId_chatIdAlt" ON "messages" ("sessionId", "chatIdAlt")`,

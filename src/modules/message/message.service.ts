@@ -44,10 +44,15 @@ export interface GetMessagesOptions {
    */
   inlineMedia?: boolean;
   /**
-   * Whether to also match row-scoped alternate identity columns (`chatIdAlt` / `authorAlt`) on
-   * individual/LID filters. Enabled by default for unscoped callers so history-only LID rows are
-   * findable by phone without writing history pairs into `lid_mappings`. Chat-scoped API keys must
-   * pass `false` so authorization stays strictly directory-based (fail closed).
+   * Opt-in switch to match row-scoped `chatIdAlt` on individual/LID filters (defaults to `false`,
+   * fail-closed). Unscoped callers (REST controller for unrestricted API keys, MCP `MessageList`
+   * tool where `invokeTool` already refuses chat-scoped keys) pass `true` so history-only LID rows
+   * are findable by phone without writing history pairs into `lid_mappings`. Chat-scoped keys must
+   * leave this `false` so chat authorization stays strictly directory-based.
+   *
+   * `authorAlt` matching in the `from` predicate is gated separately: when the query is already
+   * confined to a `chatId` (e.g. a chat-scoped key listing an authorized group), matching
+   * `authorAlt` cannot admit any row outside that chat and stays enabled.
    */
   allowAltMatch?: boolean;
 }
@@ -316,7 +321,7 @@ export class MessageService implements PluginMessagePort {
     sessionId: string,
     options: GetMessagesOptions = {},
   ): Promise<{ messages: Message[]; total: number }> {
-    const { chatId, from, after, inlineMedia, allowAltMatch = true } = options;
+    const { chatId, from, after, inlineMedia, allowAltMatch = false } = options;
     // Sanitize pagination: a non-finite limit/offset — e.g. `?limit=abc` -> NaN —
     // must never reach TypeORM's take()/skip(). Clamp to sane bounds; fall back to defaults.
     const rawLimit = options.limit;
@@ -354,7 +359,12 @@ export class MessageService implements PluginMessagePort {
       .addOrderBy(`message.${tiebreak}`, 'DESC')
       .take(limit);
 
-    if (chatIds && matchChatIdAlt) {
+    if (chatIds && matchChatIdAlt && chatId) {
+      // Match `chatIdAlt` ONLY against the requested JID's own normalized spellings (no directory
+      // expansion): if phone P was reassigned from LID A to LID B, expanding LID B -> P would
+      // traverse B -> P -> A through old rows' `chatIdAlt` and leak A's history. Directory
+      // expansion stays on the primary `chatId` column only.
+      const chatIdAlts = await this.resolveOwnJidSpellings(chatId);
       // Distribute `sessionId = :sessionId` into both OR arms (as the root WHERE) so SQLite's
       // MULTI-INDEX OR planner seeks (sessionId, chatId, createdAt) and (sessionId, chatIdAlt)
       // instead of falling back to a full-session scan on (sessionId, createdAt).
@@ -363,7 +373,7 @@ export class MessageService implements PluginMessagePort {
         {
           sessionId,
           chatIds,
-          chatIdAlts: chatIds,
+          chatIdAlts,
         },
       );
     } else {
@@ -391,17 +401,34 @@ export class MessageService implements PluginMessagePort {
       // outgoing DMs carry the peer in `chatIdAlt` and must not match). Query plan: neither `from`,
       // `author`, nor `authorAlt` is indexed - the predicate applies within the narrowed scan.
       const froms = await this.resolveJidCandidates(from);
-      if (allowAltMatch && isPersonFilter(from)) {
-        query.andWhere(
-          '(message.from IN (:...froms) OR message.author IN (:...authorFroms) OR message.authorAlt IN (:...authorAltFroms) OR (message.direction = :incomingDirection AND message.chatIdAlt IN (:...chatAltFroms)))',
-          {
-            froms,
-            authorFroms: froms,
-            authorAltFroms: froms,
-            chatAltFroms: froms,
-            incomingDirection: MessageDirection.INCOMING,
-          },
-        );
+      const isPerson = isPersonFilter(from);
+      // `chatIdAlt` matching is strictly opt-in (`allowAltMatch`) so chat-scoped keys cannot widen
+      // access to unmapped LID chats. `authorAlt` matching in this ANDed predicate stays enabled
+      // when the query is already confined to a `chatId` (a scoped key's `chatId` is already
+      // enforced by ChatScopeService.requireChat + ApiKeyGuard, so matching `authorAlt` inside an
+      // authorized group cannot admit any row outside that chat); if a restricted caller queries
+      // without `chatId` (`allowAltMatch: false` and no `chatId`), `authorAlt` stays off too.
+      // Alt predicates use only the requested JID's own normalized spellings (no directory
+      // expansion) so a reassigned phone cannot traverse LID B -> P -> LID A.
+      const matchAuthorAlt = Boolean(isPerson && (allowAltMatch || chatId));
+      const matchIncomingChatIdAlt = Boolean(isPerson && allowAltMatch);
+      if (matchAuthorAlt || matchIncomingChatIdAlt) {
+        const fromAlts = await this.resolveOwnJidSpellings(from);
+        const clauses = ['message.from IN (:...froms)', 'message.author IN (:...authorFroms)'];
+        const params: Record<string, unknown> = {
+          froms,
+          authorFroms: froms,
+        };
+        if (matchAuthorAlt) {
+          clauses.push('message.authorAlt IN (:...authorAltFroms)');
+          params.authorAltFroms = fromAlts;
+        }
+        if (matchIncomingChatIdAlt) {
+          clauses.push('(message.direction = :incomingDirection AND message.chatIdAlt IN (:...chatAltFroms))');
+          params.chatAltFroms = fromAlts;
+          params.incomingDirection = MessageDirection.INCOMING;
+        }
+        query.andWhere(`(${clauses.join(' OR ')})`, params);
       } else {
         query.andWhere('(message.from IN (:...froms) OR message.author IN (:...authorFroms))', {
           froms,
@@ -538,6 +565,15 @@ export class MessageService implements PluginMessagePort {
       lidsForPhone: phone => this.lidMappingStore.findLidsForPhone(phone),
     });
     return [...new Set([value, ...expanded])];
+  }
+
+  /**
+   * Normalized spellings of `value` itself with NO directory expansion (used for row-scoped
+   * `chatIdAlt` / `authorAlt` predicates so reassigned phones cannot bridge two distinct LIDs).
+   */
+  private async resolveOwnJidSpellings(value: string): Promise<string[]> {
+    const normalized = await expandJidCandidates(value);
+    return [...new Set([value, ...normalized])];
   }
 
   // ========== Phase 3: Reactions ==========

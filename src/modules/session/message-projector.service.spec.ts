@@ -3,7 +3,7 @@ import { getRepositoryToken } from '@nestjs/typeorm';
 import { ConfigService } from '@nestjs/config';
 import { MessageProjector, PERSIST_RETRY_DELAY_MS } from './message-projector.service';
 import { EngineRegistry } from '../../engine/engine-registry.service';
-import { Not, type Repository } from 'typeorm';
+import { DataSource, Not, type Repository } from 'typeorm';
 import { Message, MessageDirection, MessageStatus } from '../message/entities/message.entity';
 import { Session } from './entities/session.entity';
 import { EventsGateway } from '../events/events.gateway';
@@ -363,6 +363,145 @@ describe('MessageProjector', () => {
       });
       expect(inserted[2].author).toBeUndefined();
       expect(inserted[2].authorAlt).toBeUndefined();
+    });
+
+    it('enriches NULL chatIdAlt/authorAlt on already-stored rows during history replay without overwriting non-null values or content', async () => {
+      const ds = new DataSource({
+        type: 'better-sqlite3',
+        database: ':memory:',
+        entities: [Message],
+        synchronize: true,
+      });
+      await ds.initialize();
+      try {
+        const repo = ds.getRepository(Message);
+        const liveProjector = new MessageProjector(
+          repo,
+          {} as Repository<Session>,
+          engines,
+          eventsGateway as unknown as EventsGateway,
+          webhookService as unknown as WebhookService,
+          { execute: jest.fn().mockResolvedValue(undefined) } as unknown as HookManager,
+          {} as unknown as StatusStoreService,
+          { resolveSenderPhone: jest.fn().mockResolvedValue(null) } as unknown as SessionLidResolver,
+        );
+
+        // Pre-seed rows that live delivery stored before history sync arrived:
+        // 1) LID DM with NULL chatIdAlt
+        // 2) Group post with NULL authorAlt
+        // 3) Row that already has a non-null chatIdAlt (must not be overwritten)
+        // 4) Outgoing echo with NULL authorAlt (must remain NULL on fromMe)
+        await repo.save([
+          repo.create({
+            sessionId: 's1',
+            waMessageId: 'LIVE-DM',
+            chatId: '999888777666@lid',
+            from: '999888777666@lid',
+            to: 'me@c.us',
+            body: 'original live dm body',
+            direction: MessageDirection.INCOMING,
+          }),
+          repo.create({
+            sessionId: 's1',
+            waMessageId: 'LIVE-GRP',
+            chatId: '120363@g.us',
+            from: '120363@g.us',
+            to: 'me@c.us',
+            author: '555444333222@lid',
+            body: 'original live grp body',
+            direction: MessageDirection.INCOMING,
+          }),
+          repo.create({
+            sessionId: 's1',
+            waMessageId: 'LIVE-KEEP',
+            chatId: '111222333444@lid',
+            chatIdAlt: '628000keep@c.us',
+            from: '111222333444@lid',
+            to: 'me@c.us',
+            body: 'original keep body',
+            direction: MessageDirection.INCOMING,
+          }),
+          repo.create({
+            sessionId: 's1',
+            waMessageId: 'LIVE-OUT',
+            chatId: '120363@g.us',
+            from: 'me@c.us',
+            to: '120363@g.us',
+            body: 'original out body',
+            direction: MessageDirection.OUTGOING,
+          }),
+        ]);
+
+        await liveProjector.persistHistoryMessages('s1', engine, [
+          historyMessage({
+            id: 'LIVE-DM',
+            chatId: '999888777666@lid',
+            chatIdAlt: '628111000111@c.us',
+            from: '999888777666@lid',
+            body: 'replayed dm body',
+            fromMe: false,
+          }),
+          historyMessage({
+            id: 'LIVE-GRP',
+            chatId: '120363@g.us',
+            from: '120363@g.us',
+            author: '555444333222@lid',
+            authorAlt: '628222000222@c.us',
+            body: 'replayed grp body',
+            fromMe: false,
+          }),
+          historyMessage({
+            id: 'LIVE-KEEP',
+            chatId: '111222333444@lid',
+            chatIdAlt: '628999overwrite@c.us',
+            from: '111222333444@lid',
+            body: 'replayed keep body',
+            fromMe: false,
+          }),
+          historyMessage({
+            id: 'LIVE-OUT',
+            chatId: '120363@g.us',
+            from: 'me@c.us',
+            author: 'me@lid',
+            authorAlt: '628000me@c.us',
+            body: 'replayed out body',
+            fromMe: true,
+          }),
+        ]);
+
+        const rows: Array<{ waMessageId: string; chatIdAlt: string | null; authorAlt: string | null; body: string }> =
+          await ds.query(
+            `SELECT "waMessageId", "chatIdAlt", "authorAlt", "body" FROM "messages" ORDER BY "waMessageId" ASC`,
+          );
+        expect(rows).toEqual([
+          {
+            waMessageId: 'LIVE-DM',
+            chatIdAlt: '628111000111@c.us',
+            authorAlt: null,
+            body: 'original live dm body',
+          },
+          {
+            waMessageId: 'LIVE-GRP',
+            chatIdAlt: null,
+            authorAlt: '628222000222@c.us',
+            body: 'original live grp body',
+          },
+          {
+            waMessageId: 'LIVE-KEEP',
+            chatIdAlt: '628000keep@c.us',
+            authorAlt: null,
+            body: 'original keep body',
+          },
+          {
+            waMessageId: 'LIVE-OUT',
+            chatIdAlt: null,
+            authorAlt: null,
+            body: 'original out body',
+          },
+        ]);
+      } finally {
+        await ds.destroy();
+      }
     });
   });
 });

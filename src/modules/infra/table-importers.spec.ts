@@ -177,7 +177,7 @@ describe('table importers: NUL in free text', () => {
 
   it.each([
     ['sessions', { id: 's1', name: 'my-bot', pushName: nul }, [4]],
-    ['messages', { id: 'm1', chatId: nul, chatName: nul, body: nul, mediaMimetype: nul }, [4, 8, 16]],
+    ['messages', { id: 'm1', chatId: nul, chatName: nul, body: nul, mediaMimetype: nul }, [5, 10, 18]],
     [
       'statusUpdates',
       { id: 'su1', contactJid: nul, contactName: nul, contactPushName: nul, caption: nul, mediaMimetype: nul },
@@ -195,5 +195,62 @@ describe('table importers: NUL in free text', () => {
   it('keeps it in a lookup column', () => {
     expect(mapped('messages', { id: 'm1', chatId: nul })[3]).toBe(nul);
     expect(mapped('statusUpdates', { id: 'su1', contactJid: nul })[2]).toBe(nul);
+  });
+});
+
+describe('messages table importer: chatIdAlt and authorAlt', () => {
+  const messages = TABLE_IMPORTERS.find(importer => importer.key === 'messages')!;
+  const base = {
+    id: 'm1',
+    sessionId: 's1',
+    waMessageId: 'wa-1',
+    chatId: '999888777666@lid',
+    chatName: 'Alice',
+    author: '555444333222@lid',
+    from: '999888777666@lid',
+    to: 'me@c.us',
+    body: 'hi',
+    type: 'text',
+    direction: 'incoming',
+    timestamp: 1700000000,
+    metadata: null,
+    status: 'sent',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    mediaPath: null,
+    mediaMimetype: null,
+  };
+
+  it('copies chatIdAlt and authorAlt on same-version archives and derives them from metadata on older archives', () => {
+    expect(messages.sql).toContain('"chatIdAlt"');
+    expect(messages.sql).toContain('"authorAlt"');
+
+    // Same-version archive carrying explicit columns
+    const sameVersion = messages.map({
+      ...base,
+      chatIdAlt: '628111000111@c.us',
+      authorAlt: '628222000222@c.us',
+    } as never);
+    expect(sameVersion[4]).toBe('628111000111@c.us');
+    expect(sameVersion[7]).toBe('628222000222@c.us');
+
+    // Older archive without the columns, including an escaped NUL in an unrelated quote body
+    const olderArchive = messages.map({
+      ...base,
+      metadata: JSON.stringify({
+        chatIdAlt: '628333000333@c.us',
+        authorAlt: '628444000444@c.us',
+        quote: { body: 'quoted\u0000text' },
+      }),
+    } as never);
+    expect(olderArchive[4]).toBe('628333000333@c.us');
+    expect(olderArchive[7]).toBe('628444000444@c.us');
+
+    // Unparseable metadata degrades cleanly to NULL
+    const badMeta = messages.map({
+      ...base,
+      metadata: 'not-json{"chatIdAlt":"bad"}',
+    } as never);
+    expect(badMeta[4]).toBeNull();
+    expect(badMeta[7]).toBeNull();
   });
 });

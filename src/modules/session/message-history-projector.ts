@@ -1,5 +1,5 @@
 import { ConfigService } from '@nestjs/config';
-import { Repository, In } from 'typeorm';
+import { Repository, In, IsNull } from 'typeorm';
 import { QueryDeepPartialEntity } from 'typeorm';
 import { Message, MessageDirection, MessageStatus } from '../message/entities/message.entity';
 import { buildMessageMetadata } from './message-row.mapper';
@@ -50,15 +50,39 @@ export async function persistHistoryMessages(
   let inserted = 0;
   for (let i = 0; i < ids.length; i += CHUNK) {
     const chunkIds = ids.slice(i, i + CHUNK);
+    // Explicitly select `chatIdAlt` and `authorAlt` (both are `select: false` on Message) so we can
+    // enrich already-stored rows whose alt columns are still NULL.
     const existing = await messageRepository.find({
       where: { sessionId: id, waMessageId: In(chunkIds) },
-      select: { waMessageId: true },
+      select: { waMessageId: true, chatIdAlt: true, authorAlt: true },
     });
     // A delete() can retire the engine while a large batch works through its chunks; its transaction
     // has then already cleared this session's messages, and a row inserted after it (no FK) would
     // never be reaped. Same re-check the live inbound path makes after its awaits.
     if (!isLive()) break;
     const seen = new Set(existing.map(r => r.waMessageId));
+    // Enrich already-stored rows whose alt columns are still NULL (e.g. live delivery stored a
+    // LID message before history sync supplied its phone alternate). Never overwrite non-null
+    // values and never touch content or other columns.
+    for (const row of existing) {
+      if (!isLive()) break;
+      const m = byId.get(row.waMessageId);
+      if (!m) continue;
+      if (!row.chatIdAlt && m.chatIdAlt) {
+        await messageRepository.update(
+          { sessionId: id, waMessageId: row.waMessageId, chatIdAlt: IsNull() },
+          { chatIdAlt: m.chatIdAlt },
+        );
+      }
+      const incomingAuthorAlt = m.fromMe ? undefined : m.authorAlt;
+      if (!row.authorAlt && incomingAuthorAlt) {
+        await messageRepository.update(
+          { sessionId: id, waMessageId: row.waMessageId, authorAlt: IsNull() },
+          { authorAlt: incomingAuthorAlt },
+        );
+      }
+    }
+    if (!isLive()) break;
     const rows = chunkIds
       .filter(x => !seen.has(x))
       .map(x => {

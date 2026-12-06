@@ -69,7 +69,7 @@ export class Message {
    * Stored on the row so phone-filtered reads can find it without writing history pairs into
    * `lid_mappings`. Null on group/status/channel/broadcast rows and rows without an alternate.
    */
-  @Column({ nullable: true })
+  @Column({ nullable: true, select: false })
   chatIdAlt?: string;
 
   /** The sender's contact name (pushName) as the engine reported it: in a group that is the member, not
@@ -90,7 +90,7 @@ export class Message {
    * Row-scoped alternate sender JID reported by the engine (neutral `@c.us` or `@lid`) for a group,
    * status, or broadcast-list message. Null on 1:1 messages, outgoing echoes, and rows without one.
    */
-  @Column({ nullable: true })
+  @Column({ nullable: true, select: false })
   authorAlt?: string;
 
   @Column()

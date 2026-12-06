@@ -1539,17 +1539,17 @@ describe('MessageService.getMessages row-scoped alt-column filtering (SQLite)', 
       }),
     ]);
 
-    const byPhoneChat = await service.getMessages('sess-1', { chatId: PHONE });
+    const byPhoneChat = await service.getMessages('sess-1', { chatId: PHONE, allowAltMatch: true });
     expect(byPhoneChat.messages.map(m => m.waMessageId).sort()).toEqual(['hist-in-1', 'hist-out-1']);
     expect(byPhoneChat.total).toBe(2);
 
     // Inbound DM's `from` is the chat id, so `from=<phone>` matches the incoming row but NOT our outgoing echo.
-    const byPhoneFrom = await service.getMessages('sess-1', { from: PHONE });
+    const byPhoneFrom = await service.getMessages('sess-1', { from: PHONE, allowAltMatch: true });
     expect(byPhoneFrom.messages.map(m => m.waMessageId)).toEqual(['hist-in-1']);
     expect(byPhoneFrom.total).toBe(1);
 
     // Exact LID filter still returns both rows.
-    const byLidChat = await service.getMessages('sess-1', { chatId: LID });
+    const byLidChat = await service.getMessages('sess-1', { chatId: LID, allowAltMatch: true });
     expect(byLidChat.messages.map(m => m.waMessageId).sort()).toEqual(['hist-in-1', 'hist-out-1']);
   });
 
@@ -1568,7 +1568,7 @@ describe('MessageService.getMessages row-scoped alt-column filtering (SQLite)', 
       }),
     ]);
 
-    const res = await service.getMessages('sess-1', { from: OTHER_PHONE });
+    const res = await service.getMessages('sess-1', { from: OTHER_PHONE, allowAltMatch: true });
     expect(res.messages.map(m => m.waMessageId)).toEqual(['grp-1']);
     expect(res.total).toBe(1);
   });
@@ -1602,7 +1602,7 @@ describe('MessageService.getMessages row-scoped alt-column filtering (SQLite)', 
     const scopedFrom = await service.getMessages('sess-1', { from: PHONE, allowAltMatch: false });
     expect(scopedFrom.messages.map(m => m.waMessageId)).toEqual(['direct-phone-1']);
 
-    const unscoped = await service.getMessages('sess-1', { chatId: PHONE });
+    const unscoped = await service.getMessages('sess-1', { chatId: PHONE, allowAltMatch: true });
     expect(unscoped.messages.map(m => m.waMessageId).sort()).toEqual(['direct-phone-1', 'hist-lid-1']);
   });
 
@@ -1653,5 +1653,154 @@ describe('MessageService.getMessages row-scoped alt-column filtering (SQLite)', 
 
     const statusRes = await service.getMessages('sess-1', { chatId: 'status@broadcast' });
     expect(statusRes.messages.map(m => m.waMessageId)).toEqual(['status-real']);
+  });
+
+  it('does not leak another LID history through a reassigned phone via alt columns', async () => {
+    const OLD_LID = '111000111000@lid';
+    const NEW_LID = '222000222000@lid';
+    const REASSIGNED_PHONE = '628999888777@c.us';
+
+    // Current directory maps NEW_LID <-> REASSIGNED_PHONE (reassigned phone).
+    const serviceWithDir = new MessageService(
+      repo,
+      {} as EngineRegistry,
+      {} as MessageProjector,
+      {} as HookManager,
+      {
+        findLidsForPhone: (phone: string) => Promise.resolve(phone === '628999888777' ? ['222000222000'] : []),
+        findPhoneForLid: (lid: string) => Promise.resolve(lid === '222000222000' ? '628999888777' : null),
+      } as unknown as LidMappingStoreService,
+      {} as SendPacingService,
+      {} as MessageSendService,
+    );
+
+    await repo.save([
+      repo.create({
+        sessionId: 'sess-1',
+        waMessageId: 'old-lid-dm',
+        chatId: OLD_LID,
+        chatIdAlt: REASSIGNED_PHONE,
+        from: OLD_LID,
+        to: 'me@c.us',
+        body: 'old lid dm',
+        direction: MessageDirection.INCOMING,
+      }),
+      repo.create({
+        sessionId: 'sess-1',
+        waMessageId: 'old-lid-grp',
+        chatId: GROUP_ID,
+        from: GROUP_ID,
+        to: 'me@c.us',
+        author: OLD_LID,
+        authorAlt: REASSIGNED_PHONE,
+        body: 'old lid group post',
+        direction: MessageDirection.INCOMING,
+      }),
+    ]);
+
+    // Querying NEW_LID must NOT traverse NEW_LID -> REASSIGNED_PHONE -> OLD_LID via alt columns.
+    const byNewLidChat = await serviceWithDir.getMessages('sess-1', { chatId: NEW_LID, allowAltMatch: true });
+    expect(byNewLidChat.messages).toEqual([]);
+    expect(byNewLidChat.total).toBe(0);
+
+    const byNewLidFrom = await serviceWithDir.getMessages('sess-1', { from: NEW_LID, allowAltMatch: true });
+    expect(byNewLidFrom.messages).toEqual([]);
+    expect(byNewLidFrom.total).toBe(0);
+  });
+
+  it('matches group authorAlt when allowAltMatch is false and query is confined to an authorized chatId, but keeps authorAlt off without chatId', async () => {
+    await repo.save([
+      repo.create({
+        sessionId: 'sess-1',
+        waMessageId: 'grp-author-alt',
+        chatId: GROUP_ID,
+        from: GROUP_ID,
+        to: 'me@c.us',
+        author: OTHER_LID,
+        authorAlt: OTHER_PHONE,
+        body: 'group msg from lid author',
+        direction: MessageDirection.INCOMING,
+      }),
+      repo.create({
+        sessionId: 'sess-1',
+        waMessageId: 'dm-alt',
+        chatId: OTHER_LID,
+        chatIdAlt: OTHER_PHONE,
+        from: OTHER_LID,
+        to: 'me@c.us',
+        body: 'dm from lid',
+        direction: MessageDirection.INCOMING,
+      }),
+    ]);
+
+    // Scoped key authorized for GROUP_ID passes allowAltMatch: false + chatId: GROUP_ID.
+    // authorAlt matches inside the authorized group without admitting rows from any other chat.
+    const scopedGroup = await service.getMessages('sess-1', {
+      chatId: GROUP_ID,
+      from: OTHER_PHONE,
+      allowAltMatch: false,
+    });
+    expect(scopedGroup.messages.map(m => m.waMessageId)).toEqual(['grp-author-alt']);
+    expect(scopedGroup.total).toBe(1);
+
+    // Without chatId confinement, allowAltMatch: false keeps authorAlt and chatIdAlt off.
+    const scopedNoChat = await service.getMessages('sess-1', {
+      from: OTHER_PHONE,
+      allowAltMatch: false,
+    });
+    expect(scopedNoChat.messages).toEqual([]);
+    expect(scopedNoChat.total).toBe(0);
+  });
+
+  it('defaults allowAltMatch to false (opt-in) so callers must explicitly enable chatIdAlt matching', async () => {
+    await repo.save([
+      repo.create({
+        sessionId: 'sess-1',
+        waMessageId: 'optin-lid-1',
+        chatId: LID,
+        chatIdAlt: PHONE,
+        from: LID,
+        to: 'me@c.us',
+        body: 'lid row',
+        direction: MessageDirection.INCOMING,
+      }),
+    ]);
+
+    // Omitting allowAltMatch must fail closed for chatIdAlt.
+    const byDefault = await service.getMessages('sess-1', { chatId: PHONE });
+    expect(byDefault.messages).toEqual([]);
+    expect(byDefault.total).toBe(0);
+
+    // Explicit opt-in returns the row.
+    const optedIn = await service.getMessages('sess-1', { chatId: PHONE, allowAltMatch: true });
+    expect(optedIn.messages.map(m => m.waMessageId)).toEqual(['optin-lid-1']);
+  });
+
+  it('omits chatIdAlt and authorAlt from default getMessages response rows while still filtering on them', async () => {
+    await repo.save([
+      repo.create({
+        sessionId: 'sess-1',
+        waMessageId: 'shape-1',
+        chatId: LID,
+        chatIdAlt: PHONE,
+        from: LID,
+        to: 'me@c.us',
+        author: OTHER_LID,
+        authorAlt: OTHER_PHONE,
+        body: 'response shape check',
+        direction: MessageDirection.INCOMING,
+        metadata: { chatIdAlt: PHONE, authorAlt: OTHER_PHONE },
+      }),
+    ]);
+
+    const res = await service.getMessages('sess-1', { chatId: PHONE, allowAltMatch: true });
+    expect(res.messages).toHaveLength(1);
+    const [row] = res.messages;
+    expect(row.waMessageId).toBe('shape-1');
+    expect(row.chatIdAlt).toBeUndefined();
+    expect(row.authorAlt).toBeUndefined();
+    const serialized = JSON.parse(JSON.stringify(row)) as Record<string, unknown>;
+    expect('chatIdAlt' in serialized).toBe(false);
+    expect('authorAlt' in serialized).toBe(false);
   });
 });

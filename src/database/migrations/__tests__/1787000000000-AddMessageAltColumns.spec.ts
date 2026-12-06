@@ -1,5 +1,6 @@
 import { DataSource } from 'typeorm';
 import { AddMessageAltColumns1787000000000 } from '../1787000000000-AddMessageAltColumns';
+import { backfillMessageAltColumns } from '../../message-alt-backfill';
 
 describe('AddMessageAltColumns migration', () => {
   let ds: DataSource;
@@ -79,6 +80,47 @@ describe('AddMessageAltColumns migration', () => {
     await expect(migration.up(runner)).resolves.not.toThrow();
     await migration.down(runner);
     await expect(migration.down(runner)).resolves.not.toThrow();
+    await runner.release();
+  });
+
+  it('backfills metadata with escaped NULs and skips unparseable rows across keyset pages without overwriting non-null values', async () => {
+    const runner = ds.createQueryRunner();
+    const migration = new AddMessageAltColumns1787000000000();
+
+    // Add a row whose metadata contains an escaped NUL in an unrelated quote body (valid simple-json
+    // that previously broke Postgres ::jsonb with SQLSTATE 22P05) plus a row that already has a
+    // non-null chatIdAlt (must never be overwritten).
+    await ds.query(
+      `INSERT INTO "messages" ("id", "sessionId", "chatId", "author", "from", "to", "metadata") VALUES
+        ('m-nul', 's1', '777888999000@lid', NULL, '777888999000@lid', 'me@c.us', ?),
+        ('m-keep', 's1', '123456@lid', NULL, '123456@lid', 'me@c.us', '{"chatIdAlt":"628999@c.us"}')`,
+      [JSON.stringify({ chatIdAlt: '628000111222@c.us', quote: { body: 'quoted\u0000text' } })],
+    );
+
+    // Pre-add columns and seed m-keep with an existing non-null chatIdAlt to verify no overwrite.
+    await runner.query(`ALTER TABLE "messages" ADD COLUMN "chatIdAlt" varchar NULL`);
+    await runner.query(`ALTER TABLE "messages" ADD COLUMN "authorAlt" varchar NULL`);
+    await runner.query(`UPDATE "messages" SET "chatIdAlt" = '628111existing@c.us' WHERE "id" = 'm-keep'`);
+
+    // Exercise keyset pagination across multiple pages with batchSize=2.
+    const stats = await backfillMessageAltColumns(runner, 2);
+    expect(stats.updated).toBe(4);
+    expect(stats.skipped).toBeGreaterThanOrEqual(2); // m-badjson, m-nonstring, m-keep
+
+    const rows = (await runner.query(
+      `SELECT "id", "chatIdAlt", "authorAlt" FROM "messages" WHERE "id" IN ('m-nul', 'm-badjson', 'm-keep') ORDER BY "id" ASC`,
+    )) as Array<{ id: string; chatIdAlt: string | null; authorAlt: string | null }>;
+    expect(rows).toEqual([
+      { id: 'm-badjson', chatIdAlt: null, authorAlt: null },
+      { id: 'm-keep', chatIdAlt: '628111existing@c.us', authorAlt: null },
+      { id: 'm-nul', chatIdAlt: '628000111222@c.us', authorAlt: null },
+    ]);
+
+    // Second run is a clean idempotent no-op (0 updated).
+    const rerun = await backfillMessageAltColumns(runner, 2);
+    expect(rerun.updated).toBe(0);
+
+    await migration.down(runner);
     await runner.release();
   });
 });
