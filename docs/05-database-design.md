@@ -522,8 +522,10 @@ CREATE TABLE messages (
     "sessionId" UUID NOT NULL,
     "waMessageId" VARCHAR,                -- nullable; transient outgoing rows have none yet
     "chatId" VARCHAR NOT NULL,
+    "chatIdAlt" VARCHAR,                  -- nullable; row-scoped alternate chat JID (e.g. phone for history-only LID DM)
     "chatName" VARCHAR,                   -- nullable; inbound sender pushName (the member, in a group)
     author VARCHAR,                       -- nullable; sender JID for a group, status or broadcast-list message
+    "authorAlt" VARCHAR,                  -- nullable; row-scoped alternate sender JID
     "from" VARCHAR NOT NULL,
     "to" VARCHAR NOT NULL,
     body TEXT,
@@ -910,7 +912,8 @@ src/database/migrations/           # data connection (pluggable)
 ├── 1786700000000-AddMessagesSessionChatCreatedAtIndex.ts   # (sessionId, chatId, createdAt): chat thread pages
 ├── 1786800000000-AddBaileysStoredMessagesSessionCreatedIdIndex.ts   # (sessionId, createdAt, id) index for the Baileys store cap trim
 ├── 1786900000000-ScrubRevokedMessageContent.ts   # clears content kept on rows revoked by earlier releases
-└── 1786950000000-ScrubNonPhoneLidMappings.ts   # drops lid_mappings rows where earlier releases stored a broadcast id as the phone
+├── 1786950000000-ScrubNonPhoneLidMappings.ts   # drops lid_mappings rows where earlier releases stored a broadcast id as the phone
+└── 1787000000000-AddMessageAltColumns.ts   # messages.chatIdAlt/authorAlt columns, backfill from metadata, and (sessionId, chatIdAlt) index
 ```
 
 > [!NOTE]

@@ -12,6 +12,7 @@ import { applyGlobalValidation } from './../src/config/app-validation';
 import { AuthService } from './../src/modules/auth/auth.service';
 import { ApiKeyRole } from './../src/modules/auth/entities/api-key.entity';
 import { Session } from './../src/modules/session/entities/session.entity';
+import { Message, MessageDirection } from './../src/modules/message/entities/message.entity';
 
 /**
  * End-to-end proof of the chat fence through the real HTTP stack (guard + reflector metadata + DI +
@@ -82,6 +83,43 @@ describe('Chat-restricted API keys (e2e)', () => {
     await get(`${path}?chatId=${OTHER}`, chatKey).expect(403);
     await get(`${path}?chatId=${ALLOWED}`, chatKey).expect(200);
     await get(path, openKey).expect(200);
+  });
+
+  it('does not widen a chat-scoped key to unlinked LID rows via chatIdAlt while unscoped keys see them', async () => {
+    const messageRepo: Repository<Message> = app.get(getRepositoryToken(Message, 'data'));
+    const unlinkedLid = '999888777666@lid';
+    await messageRepo.save([
+      messageRepo.create({
+        sessionId,
+        waMessageId: 'e2e-direct-allowed',
+        chatId: ALLOWED,
+        from: ALLOWED,
+        to: 'me@c.us',
+        body: 'direct allowed row',
+        direction: MessageDirection.INCOMING,
+      }),
+      messageRepo.create({
+        sessionId,
+        waMessageId: 'e2e-unlinked-lid',
+        chatId: unlinkedLid,
+        chatIdAlt: ALLOWED,
+        from: unlinkedLid,
+        to: 'me@c.us',
+        body: 'history-only lid row',
+        direction: MessageDirection.INCOMING,
+      }),
+    ]);
+
+    const path = `/api/sessions/${sessionId}/messages?chatId=${ALLOWED}`;
+    const scopedRes = await get(path, chatKey).expect(200);
+    const scopedIds = (scopedRes.body as { messages: Array<{ waMessageId: string }> }).messages.map(m => m.waMessageId);
+    expect(scopedIds).toEqual(['e2e-direct-allowed']);
+
+    const openRes = await get(path, openKey).expect(200);
+    const openIds = (openRes.body as { messages: Array<{ waMessageId: string }> }).messages
+      .map(m => m.waMessageId)
+      .sort();
+    expect(openIds).toEqual(['e2e-direct-allowed', 'e2e-unlinked-lid']);
   });
 
   it.each(['chats', 'groups', 'contacts', 'labels/1/chats'])('admits the filtered list route %s', async route => {

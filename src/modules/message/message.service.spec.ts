@@ -1,10 +1,10 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
-import { FindOperator, In, Not, Repository } from 'typeorm';
+import { DataSource, FindOperator, In, Not, Repository } from 'typeorm';
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { MessageService, spendInlineMediaBudget } from './message.service';
 import { MessageSendService } from './message-send.service';
-import { Message } from './entities/message.entity';
+import { Message, MessageDirection } from './entities/message.entity';
 import { EngineRegistry } from '../../engine/engine-registry.service';
 import { MessageProjector } from '../session/message-projector.service';
 import type { IWhatsAppEngine } from '../../engine/interfaces/whatsapp-engine.interface';
@@ -554,22 +554,22 @@ describe('MessageService', () => {
     // Captures the candidate arrays the service binds, so the scoping is asserted directly.
     const makeCaptureQb = () => {
       const captured: { chatIds?: string[]; froms?: string[]; authorFroms?: string[] } = {};
+      const recordParams = (
+        _clause: string,
+        params?: { chatIds?: string[]; froms?: string[]; authorFroms?: string[] },
+      ) => {
+        if (params?.chatIds) captured.chatIds = params.chatIds;
+        if (params?.froms) captured.froms = params.froms;
+        if (params?.authorFroms) captured.authorFroms = params.authorFroms;
+        return qb;
+      };
       const qb = {
-        where: jest.fn().mockReturnThis(),
+        where: jest.fn().mockImplementation(recordParams),
         orderBy: jest.fn().mockReturnThis(),
         addOrderBy: jest.fn().mockReturnThis(),
         skip: jest.fn().mockReturnThis(),
         take: jest.fn().mockReturnThis(),
-        andWhere: jest
-          .fn()
-          .mockImplementation(
-            (_clause: string, params?: { chatIds?: string[]; froms?: string[]; authorFroms?: string[] }) => {
-              if (params?.chatIds) captured.chatIds = params.chatIds;
-              if (params?.froms) captured.froms = params.froms;
-              if (params?.authorFroms) captured.authorFroms = params.authorFroms;
-              return qb;
-            },
-          ),
+        andWhere: jest.fn().mockImplementation(recordParams),
       };
       return { qb: withListRead(qb, repository, () => []), captured };
     };
@@ -686,16 +686,17 @@ describe('MessageService', () => {
 
     const makeChatQb = () => {
       let chatIds: string[] | null = null;
+      const recordChatIds = (_clause: string, params?: { chatIds?: string[] }) => {
+        if (params?.chatIds) chatIds = params.chatIds;
+        return qb;
+      };
       const qb = {
-        where: jest.fn().mockReturnThis(),
+        where: jest.fn().mockImplementation(recordChatIds),
         orderBy: jest.fn().mockReturnThis(),
         addOrderBy: jest.fn().mockReturnThis(),
         skip: jest.fn().mockReturnThis(),
         take: jest.fn().mockReturnThis(),
-        andWhere: jest.fn().mockImplementation((_clause: string, params?: { chatIds?: string[] }) => {
-          if (params?.chatIds) chatIds = params.chatIds;
-          return qb;
-        }),
+        andWhere: jest.fn().mockImplementation(recordChatIds),
       };
       return withListRead(qb, repository, () => (chatIds && chatIds.includes(stored.chatId) ? [stored] : []));
     };
@@ -1470,5 +1471,187 @@ describe('spendInlineMediaBudget', () => {
     expect(rows[0].metadata.media).toBeUndefined();
     expect(mediaOf(rows[1]).data).toHaveLength(3000);
     expect(mediaOf(rows[1]).omitted).toBeUndefined();
+  });
+});
+
+// ── Row-scoped chatIdAlt / authorAlt filtering (real SQLite) ─────────
+describe('MessageService.getMessages row-scoped alt-column filtering (SQLite)', () => {
+  let ds: DataSource;
+  let repo: Repository<Message>;
+  let service: MessageService;
+
+  const LID = '999888777666@lid';
+  const PHONE = '628111000111@c.us';
+  const GROUP_ID = '120363999@g.us';
+  const OTHER_LID = '444333222111@lid';
+  const OTHER_PHONE = '628222000222@c.us';
+
+  beforeEach(async () => {
+    ds = new DataSource({
+      type: 'better-sqlite3',
+      database: ':memory:',
+      entities: [Message],
+      synchronize: true,
+    });
+    await ds.initialize();
+    repo = ds.getRepository(Message);
+    // Empty lid_mappings directory: nothing resolves through the global table.
+    const emptyLidStore = {
+      findLidsForPhone: jest.fn().mockResolvedValue([]),
+      findPhoneForLid: jest.fn().mockResolvedValue(null),
+    } as unknown as LidMappingStoreService;
+    service = new MessageService(
+      repo,
+      {} as EngineRegistry,
+      {} as MessageProjector,
+      {} as HookManager,
+      emptyLidStore,
+      inertPacing(),
+      {} as MessageSendService,
+    );
+  });
+
+  afterEach(async () => {
+    await ds.destroy();
+  });
+
+  it('matches a history-only LID DM row by phone chatId, phone from, and exact LID with empty lid_mappings', async () => {
+    await repo.save([
+      repo.create({
+        sessionId: 'sess-1',
+        waMessageId: 'hist-in-1',
+        chatId: LID,
+        chatIdAlt: PHONE,
+        from: LID,
+        to: 'me@c.us',
+        body: 'inbound history lid dm',
+        direction: MessageDirection.INCOMING,
+      }),
+      repo.create({
+        sessionId: 'sess-1',
+        waMessageId: 'hist-out-1',
+        chatId: LID,
+        chatIdAlt: PHONE,
+        from: 'me@c.us',
+        to: LID,
+        body: 'outbound history lid dm',
+        direction: MessageDirection.OUTGOING,
+      }),
+    ]);
+
+    const byPhoneChat = await service.getMessages('sess-1', { chatId: PHONE });
+    expect(byPhoneChat.messages.map(m => m.waMessageId).sort()).toEqual(['hist-in-1', 'hist-out-1']);
+    expect(byPhoneChat.total).toBe(2);
+
+    // Inbound DM's `from` is the chat id, so `from=<phone>` matches the incoming row but NOT our outgoing echo.
+    const byPhoneFrom = await service.getMessages('sess-1', { from: PHONE });
+    expect(byPhoneFrom.messages.map(m => m.waMessageId)).toEqual(['hist-in-1']);
+    expect(byPhoneFrom.total).toBe(1);
+
+    // Exact LID filter still returns both rows.
+    const byLidChat = await service.getMessages('sess-1', { chatId: LID });
+    expect(byLidChat.messages.map(m => m.waMessageId).sort()).toEqual(['hist-in-1', 'hist-out-1']);
+  });
+
+  it('matches a group row with authorAlt when filtering by phone from', async () => {
+    await repo.save([
+      repo.create({
+        sessionId: 'sess-1',
+        waMessageId: 'grp-1',
+        chatId: GROUP_ID,
+        from: GROUP_ID,
+        to: 'me@c.us',
+        author: OTHER_LID,
+        authorAlt: OTHER_PHONE,
+        body: 'group msg from lid author',
+        direction: MessageDirection.INCOMING,
+      }),
+    ]);
+
+    const res = await service.getMessages('sess-1', { from: OTHER_PHONE });
+    expect(res.messages.map(m => m.waMessageId)).toEqual(['grp-1']);
+    expect(res.total).toBe(1);
+  });
+
+  it('fails closed when allowAltMatch is false (chat-scoped key) and matches when unscoped', async () => {
+    await repo.save([
+      repo.create({
+        sessionId: 'sess-1',
+        waMessageId: 'hist-lid-1',
+        chatId: LID,
+        chatIdAlt: PHONE,
+        from: LID,
+        to: 'me@c.us',
+        body: 'lid row',
+        direction: MessageDirection.INCOMING,
+      }),
+      repo.create({
+        sessionId: 'sess-1',
+        waMessageId: 'direct-phone-1',
+        chatId: PHONE,
+        from: PHONE,
+        to: 'me@c.us',
+        body: 'direct phone row',
+        direction: MessageDirection.INCOMING,
+      }),
+    ]);
+
+    const scoped = await service.getMessages('sess-1', { chatId: PHONE, allowAltMatch: false });
+    expect(scoped.messages.map(m => m.waMessageId)).toEqual(['direct-phone-1']);
+
+    const scopedFrom = await service.getMessages('sess-1', { from: PHONE, allowAltMatch: false });
+    expect(scopedFrom.messages.map(m => m.waMessageId)).toEqual(['direct-phone-1']);
+
+    const unscoped = await service.getMessages('sess-1', { chatId: PHONE });
+    expect(unscoped.messages.map(m => m.waMessageId).sort()).toEqual(['direct-phone-1', 'hist-lid-1']);
+  });
+
+  it('leaves group and status filters unaffected (no alt-column matching)', async () => {
+    await repo.save([
+      repo.create({
+        sessionId: 'sess-1',
+        waMessageId: 'grp-real',
+        chatId: GROUP_ID,
+        from: GROUP_ID,
+        to: 'me@c.us',
+        body: 'real group row',
+        direction: MessageDirection.INCOMING,
+      }),
+      repo.create({
+        sessionId: 'sess-1',
+        waMessageId: 'alt-spoof-grp',
+        chatId: LID,
+        chatIdAlt: GROUP_ID,
+        from: LID,
+        to: 'me@c.us',
+        body: 'should not match group filter via chatIdAlt',
+        direction: MessageDirection.INCOMING,
+      }),
+      repo.create({
+        sessionId: 'sess-1',
+        waMessageId: 'status-real',
+        chatId: 'status@broadcast',
+        from: 'status@broadcast',
+        to: 'me@c.us',
+        body: 'real status',
+        direction: MessageDirection.INCOMING,
+      }),
+      repo.create({
+        sessionId: 'sess-1',
+        waMessageId: 'alt-spoof-status',
+        chatId: LID,
+        chatIdAlt: 'status@broadcast',
+        from: LID,
+        to: 'me@c.us',
+        body: 'should not match status filter via chatIdAlt',
+        direction: MessageDirection.INCOMING,
+      }),
+    ]);
+
+    const grpRes = await service.getMessages('sess-1', { chatId: GROUP_ID });
+    expect(grpRes.messages.map(m => m.waMessageId)).toEqual(['grp-real']);
+
+    const statusRes = await service.getMessages('sess-1', { chatId: 'status@broadcast' });
+    expect(statusRes.messages.map(m => m.waMessageId)).toEqual(['status-real']);
   });
 });

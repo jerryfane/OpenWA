@@ -68,9 +68,11 @@ export async function persistHistoryMessages(
           sessionId: id,
           waMessageId: m.id,
           chatId: m.chatId,
+          chatIdAlt: m.chatIdAlt,
           // Group poster for inbound rows only — the account's own backfilled group messages must
           // not carry author (the column's contract is "null on outgoing echoes").
           author: m.fromMe ? undefined : m.author,
+          authorAlt: m.fromMe ? undefined : m.authorAlt,
           from: m.from,
           to: m.to,
           body: m.body,

@@ -8,11 +8,12 @@ import { MessageProjector } from '../session/message-projector.service';
 import { SendTextMessageDto, SendMediaMessageDto, SendAudioMessageDto, MessageResponseDto } from './dto';
 import { SendTemplateMessageDto } from './dto/send-template.dto';
 import { ReplyMessageDto, ClickButtonDto } from './dto/message-actions.dto';
-import { Message } from './entities/message.entity';
+import { Message, MessageDirection } from './entities/message.entity';
 import { HookManager, applySendingGate } from '../../core/hooks';
 import { SendPacingService } from './send-pacing.service';
 import { createLogger } from '../../common/services/logger.service';
 import { resolveJidCandidates as expandJidCandidates } from '../../engine/identity/jid-candidates';
+import { parseWaId } from '../../engine/identity/wa-id';
 import { LidMappingStoreService } from '../../engine/identity/lid-mapping-store.service';
 import { ChatMediaArchiveService } from '../chat-media/chat-media-archive.service';
 import { StorageService, isMissingObjectError } from '../../common/storage/storage.service';
@@ -42,6 +43,19 @@ export interface GetMessagesOptions {
    * page; a client reading many pages usually wants the rows, not the bytes. Defaults to true.
    */
   inlineMedia?: boolean;
+  /**
+   * Whether to also match row-scoped alternate identity columns (`chatIdAlt` / `authorAlt`) on
+   * individual/LID filters. Enabled by default for unscoped callers so history-only LID rows are
+   * findable by phone without writing history pairs into `lid_mappings`. Chat-scoped API keys must
+   * pass `false` so authorization stays strictly directory-based (fail closed).
+   */
+  allowAltMatch?: boolean;
+}
+
+/** True when a filter names an individual user, a LID, or a bare phone number (not a group/status/newsletter/broadcast). */
+function isPersonFilter(value: string): boolean {
+  const { kind } = parseWaId(value);
+  return kind === 'user' || kind === 'lid' || (kind === 'unknown' && !value.includes('@'));
 }
 
 /**
@@ -302,7 +316,7 @@ export class MessageService implements PluginMessagePort {
     sessionId: string,
     options: GetMessagesOptions = {},
   ): Promise<{ messages: Message[]; total: number }> {
-    const { chatId, from, after, inlineMedia } = options;
+    const { chatId, from, after, inlineMedia, allowAltMatch = true } = options;
     // Sanitize pagination: a non-finite limit/offset — e.g. `?limit=abc` -> NaN —
     // must never reach TypeORM's take()/skip(). Clamp to sane bounds; fall back to defaults.
     const rawLimit = options.limit;
@@ -316,18 +330,21 @@ export class MessageService implements PluginMessagePort {
     // by a raw engine id) while the caller filters by the neutral `@c.us` from the chat list - same
     // chat, different dialect. Resolving both sides through the table keeps them equal.
     const chatIds = chatId ? await this.resolveJidCandidates(chatId) : undefined;
+    const matchChatIdAlt = Boolean(allowAltMatch && chatId && isPersonFilter(chatId));
     // SQLite has no planner statistics here (nothing runs ANALYZE), so with several chatId candidates
-    // it prefers the (sessionId, createdAt) index because it already yields the order, and walks the
-    // whole session filtering chatId row by row. The unary `+` takes createdAt out of index-order
-    // consideration, so it seeks (sessionId, chatId, createdAt) and sorts only that chat's rows, the
-    // plan ANALYZE would pick. A single candidate already uses that index in order, and PostgreSQL
-    // (no unary `+` on timestamps) has statistics, so both keep the plain key.
+    // (or a MULTI-INDEX OR with chatIdAlt) it prefers the (sessionId, createdAt) index because it
+    // already yields the order, and walks the whole session filtering chatId row by row. The unary
+    // `+` takes createdAt out of index-order consideration, so it seeks (sessionId, chatId, createdAt)
+    // (and (sessionId, chatIdAlt) when matching alts) and sorts only that chat's rows, the plan
+    // ANALYZE would pick. A single candidate without an OR already uses that index in order, and
+    // PostgreSQL (no unary `+` on timestamps) has statistics, so both keep the plain key.
     const createdAtKey =
-      tiebreak === 'rowid' && chatIds !== undefined && chatIds.length > 1 ? '+message.createdAt' : 'message.createdAt';
+      tiebreak === 'rowid' && chatIds !== undefined && (chatIds.length > 1 || matchChatIdAlt)
+        ? '+message.createdAt'
+        : 'message.createdAt';
 
     const query = this.messageRepository
       .createQueryBuilder('message')
-      .where('message.sessionId = :sessionId', { sessionId })
       .orderBy(createdAtKey, 'DESC')
       // `createdAt` is not unique: SQLite stores whole seconds, Postgres NOW() is transaction-scoped
       // so a bulk write ties every row, and a history backfill stamps WhatsApp's own second-resolution
@@ -337,15 +354,30 @@ export class MessageService implements PluginMessagePort {
       .addOrderBy(`message.${tiebreak}`, 'DESC')
       .take(limit);
 
+    if (chatIds && matchChatIdAlt) {
+      // Distribute `sessionId = :sessionId` into both OR arms (as the root WHERE) so SQLite's
+      // MULTI-INDEX OR planner seeks (sessionId, chatId, createdAt) and (sessionId, chatIdAlt)
+      // instead of falling back to a full-session scan on (sessionId, createdAt).
+      query.where(
+        '((message.sessionId = :sessionId AND message.chatId IN (:...chatIds)) OR (message.sessionId = :sessionId AND message.chatIdAlt IN (:...chatIdAlts)))',
+        {
+          sessionId,
+          chatIds,
+          chatIdAlts: chatIds,
+        },
+      );
+    } else {
+      query.where('message.sessionId = :sessionId', { sessionId });
+      if (chatIds) {
+        query.andWhere('message.chatId IN (:...chatIds)', { chatIds });
+      }
+    }
+
     // `after` replaces the offset rather than adding to it: mixing a row anchor with a count is
     // meaningless, and silently ignoring one of the two is friendlier to an SDK that always sends
     // `offset=0` than a 400 would be.
     if (after === undefined) {
       query.skip(offset);
-    }
-
-    if (chatIds) {
-      query.andWhere('message.chatId IN (:...chatIds)', { chatIds });
     }
 
     if (from) {
@@ -354,15 +386,28 @@ export class MessageService implements PluginMessagePort {
       // silent miss (a lid-stored author vs a phone filter) into a hit.
       // A group message stores the real sender in `author` (`from` holds the group JID), so match
       // BOTH columns against the same candidate set or the filter skips every group message the
-      // person wrote. Query plan: neither `from` nor `author` is indexed - the predicate applies
-      // within the (sessionId, createdAt)-narrowed scan exactly as the from-only filter did, so the
-      // OR costs nothing the old plan didn't already pay. No new index: per-session narrowing
-      // dominates selectivity and a single btree cannot serve an OR across two columns anyway.
+      // person wrote. For unscoped person/LID filters, also match row-scoped `authorAlt` (group
+      // sender alternate) and `chatIdAlt` on incoming rows (an inbound DM's `from` is the chat id;
+      // outgoing DMs carry the peer in `chatIdAlt` and must not match). Query plan: neither `from`,
+      // `author`, nor `authorAlt` is indexed - the predicate applies within the narrowed scan.
       const froms = await this.resolveJidCandidates(from);
-      query.andWhere('(message.from IN (:...froms) OR message.author IN (:...authorFroms))', {
-        froms,
-        authorFroms: froms,
-      });
+      if (allowAltMatch && isPersonFilter(from)) {
+        query.andWhere(
+          '(message.from IN (:...froms) OR message.author IN (:...authorFroms) OR message.authorAlt IN (:...authorAltFroms) OR (message.direction = :incomingDirection AND message.chatIdAlt IN (:...chatAltFroms)))',
+          {
+            froms,
+            authorFroms: froms,
+            authorAltFroms: froms,
+            chatAltFroms: froms,
+            incomingDirection: MessageDirection.INCOMING,
+          },
+        );
+      } else {
+        query.andWhere('(message.from IN (:...froms) OR message.author IN (:...authorFroms))', {
+          froms,
+          authorFroms: froms,
+        });
+      }
     }
 
     // A budget of 0 means "never inline" and grants no single-payload allowance, which is exactly

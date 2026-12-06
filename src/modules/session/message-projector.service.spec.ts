@@ -299,6 +299,71 @@ describe('MessageProjector', () => {
         else process.env.MESSAGE_RETENTION_DAYS = prev;
       }
     });
+
+    it('persists chatIdAlt and authorAlt columns alongside metadata (omitting authorAlt on fromMe echoes)', async () => {
+      const inserted: Array<Partial<Message>> = [];
+      const qb = {
+        insert: jest.fn(),
+        values: jest.fn(),
+        orIgnore: jest.fn(),
+        execute: jest.fn().mockResolvedValue(undefined),
+      };
+      qb.insert.mockReturnValue(qb);
+      qb.values.mockImplementation((rows: Array<Partial<Message>>) => {
+        inserted.push(...rows);
+        return qb;
+      });
+      qb.orIgnore.mockReturnValue(qb);
+      (messageRepository as unknown as { createQueryBuilder: jest.Mock }).createQueryBuilder = jest
+        .fn()
+        .mockReturnValue(qb);
+
+      await projector.persistHistoryMessages('s1', engine, [
+        historyMessage({
+          id: 'DM1',
+          chatId: '999888777666@lid',
+          chatIdAlt: '628111000111@c.us',
+          from: '999888777666@lid',
+          fromMe: false,
+        }),
+        historyMessage({
+          id: 'GRP1',
+          chatId: '120363@g.us',
+          from: '120363@g.us',
+          author: '555444333222@lid',
+          authorAlt: '628222000222@c.us',
+          fromMe: false,
+        }),
+        historyMessage({
+          id: 'OUT1',
+          chatId: '999888777666@lid',
+          chatIdAlt: '628111000111@c.us',
+          author: 'me@lid',
+          authorAlt: '628000@c.us',
+          fromMe: true,
+        }),
+      ]);
+
+      expect(inserted).toHaveLength(3);
+      expect(inserted[0]).toMatchObject({
+        waMessageId: 'DM1',
+        chatIdAlt: '628111000111@c.us',
+        metadata: { chatIdAlt: '628111000111@c.us' },
+      });
+      expect(inserted[0].authorAlt).toBeUndefined();
+      expect(inserted[1]).toMatchObject({
+        waMessageId: 'GRP1',
+        authorAlt: '628222000222@c.us',
+        metadata: { authorAlt: '628222000222@c.us' },
+      });
+      expect(inserted[1].chatIdAlt).toBeUndefined();
+      expect(inserted[2]).toMatchObject({
+        waMessageId: 'OUT1',
+        chatIdAlt: '628111000111@c.us',
+      });
+      expect(inserted[2].author).toBeUndefined();
+      expect(inserted[2].authorAlt).toBeUndefined();
+    });
   });
 });
 

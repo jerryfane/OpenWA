@@ -40,6 +40,10 @@ export enum MessageStatus {
 // stats reads that filter on chatId without a session. The explicit name matches the migration that
 // creates it on synchronize-disabled deployments, so both schema paths converge on one index.
 @Index('IDX_messages_sessionId_chatId_createdAt', ['sessionId', 'chatId', 'createdAt'])
+// Composite index for row-scoped alternate chatId lookups (history-only LID rows matched by phone).
+// The explicit name matches the migration that creates it on synchronize-disabled deployments, so
+// both schema paths converge on one index.
+@Index('IDX_messages_sessionId_chatIdAlt', ['sessionId', 'chatIdAlt'])
 // Composite index for the ack-driven status UPDATE (scoped by sessionId + waMessageId).
 // Without it every ack does a full table scan of a hot table.
 @Index('UQ_messages_sessionId_waMessageId', ['sessionId', 'waMessageId'], { unique: true })
@@ -59,6 +63,15 @@ export class Message {
   @Column()
   chatId!: string;
 
+  /**
+   * Row-scoped alternate chat JID reported by the engine (neutral `@c.us` or `@lid`), e.g. when a
+   * history-only DM arrived under a LID and its phone was known only from that batch's lidPnMappings.
+   * Stored on the row so phone-filtered reads can find it without writing history pairs into
+   * `lid_mappings`. Null on group/status/channel/broadcast rows and rows without an alternate.
+   */
+  @Column({ nullable: true })
+  chatIdAlt?: string;
+
   /** The sender's contact name (pushName) as the engine reported it: in a group that is the member, not
    *  the group. Null on legacy rows and on rows that carried no contact. */
   @Column({ nullable: true, transformer: NulFreeTransformer })
@@ -72,6 +85,13 @@ export class Message {
    */
   @Column({ nullable: true })
   author?: string;
+
+  /**
+   * Row-scoped alternate sender JID reported by the engine (neutral `@c.us` or `@lid`) for a group,
+   * status, or broadcast-list message. Null on 1:1 messages, outgoing echoes, and rows without one.
+   */
+  @Column({ nullable: true })
+  authorAlt?: string;
 
   @Column()
   from!: string;
