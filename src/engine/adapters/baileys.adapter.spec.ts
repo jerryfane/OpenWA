@@ -227,6 +227,10 @@ import { LidNotMappedError } from '../../common/errors/lid-not-mapped.error';
 import { countsTowardSendBreaker, sentNothing } from '../../modules/message/send-pacing.service';
 import { loadRemoteMediaBuffer } from '../../common/media/load-remote-media';
 import * as safeLinkPreview from './safe-link-preview';
+import { DataSource } from 'typeorm';
+import { LidMapping } from '../identity/lid-mapping.entity';
+import { LidMappingStoreService } from '../identity/lid-mapping-store.service';
+import type { BaileysSessionStore } from './baileys-session-store';
 
 const fakeStore = {
   put: jest.fn().mockResolvedValue(undefined),
@@ -279,6 +283,40 @@ const newAdapter = (): BaileysAdapter =>
     authDir: './data/baileys',
     messageStore: fakeStore,
   });
+
+/**
+ * An adapter over a real in-memory `lid_mappings` table, the identity store production gives it.
+ * `learned()` settles every buffered-history learning the adapter has started.
+ */
+async function newAdapterWithTable(): Promise<{
+  adapter: BaileysAdapter;
+  table: DataSource;
+  learned: () => Promise<unknown>;
+}> {
+  const table = new DataSource({
+    type: 'better-sqlite3',
+    database: ':memory:',
+    entities: [LidMapping],
+    synchronize: true,
+  });
+  await table.initialize();
+  const lidMappingStore = new LidMappingStoreService(table.getRepository(LidMapping));
+  await lidMappingStore.onModuleInit();
+  const adapter = new BaileysAdapter({
+    sessionId: 'sess-1',
+    dbSessionId: 'db-uuid-1',
+    authDir: './data/baileys',
+    messageStore: fakeStore,
+    lidMappingStore,
+  });
+  // The session store is private; spying on it is how the test knows learning has finished.
+  const { sessionStore } = adapter as unknown as { sessionStore: BaileysSessionStore };
+  const learning = jest.spyOn(sessionStore, 'addHistoryLidMappings');
+  return { adapter, table, learned: () => Promise.all(learning.mock.results.map(r => r.value as Promise<void>)) };
+}
+
+const tableRows = (table: DataSource): Promise<{ lid: string; phone: string | null }[]> =>
+  table.query(`SELECT "lid", "phone" FROM "lid_mappings" ORDER BY "lid"`);
 
 const noopCallbacks = (over: Partial<EngineEventCallbacks> = {}): EngineEventCallbacks => over;
 
@@ -2605,7 +2643,7 @@ describe('BaileysAdapter inbound fan-out', () => {
 
     const onHistoryMessages = jest.fn<void, [IncomingMessage[]]>();
     const onMessage = jest.fn<void, [IncomingMessage]>();
-    const adapter = newAdapter();
+    const { adapter, table, learned } = await newAdapterWithTable();
     try {
       await adapter.initialize({ onHistoryMessages, onMessage });
 
@@ -2640,7 +2678,7 @@ describe('BaileysAdapter inbound fan-out', () => {
       realEv.flush();
 
       await new Promise(r => setImmediate(r));
-      await new Promise(r => setImmediate(r));
+      await learned();
 
       expect(onHistoryMessages).toHaveBeenCalledTimes(1);
       // The backfill is mapped before the pairs are learned, so its primary stays as sent and the
@@ -2650,10 +2688,16 @@ describe('BaileysAdapter inbound fan-out', () => {
       expect(dm.chatIdAlt).toBe('628111000111@c.us');
       expect(grp.author).toBe('555444333222@lid');
       expect(grp.authorAlt).toBe('628222000222@c.us');
-      // Nothing mapped this lid before, so the pair filled the gap: later traffic resolves the phone.
+      // Nothing mapped either lid before, so the pairs filled the gaps: the table now lets a phone
+      // filter find these chats, and later traffic resolves the phone.
+      expect(await tableRows(table)).toEqual([
+        { lid: '555444333222', phone: '628222000222' },
+        { lid: '999888777666', phone: '628111000111' },
+      ]);
       expect(await liveChatId(realEv, onMessage)).toBe('628111000111@c.us');
     } finally {
       realEv.destroy();
+      await table.destroy();
     }
   });
 
@@ -2717,7 +2761,7 @@ describe('BaileysAdapter inbound fan-out', () => {
 
     const onHistoryMessages = jest.fn<void, [IncomingMessage[]]>();
     const onMessage = jest.fn<void, [IncomingMessage]>();
-    const adapter = newAdapter();
+    const { adapter, table, learned } = await newAdapterWithTable();
     try {
       await adapter.initialize({ onHistoryMessages, onMessage });
       // The live mapping is known before the sync starts.
@@ -2743,7 +2787,7 @@ describe('BaileysAdapter inbound fan-out', () => {
       }
       realEv.flush();
       await new Promise(r => setImmediate(r));
-      await new Promise(r => setImmediate(r));
+      await learned();
 
       realEv.emit('messages.upsert', {
         type: 'notify',
@@ -2764,8 +2808,10 @@ describe('BaileysAdapter inbound fan-out', () => {
         expect(m.chatId).toBe('628333000333@c.us');
         expect(m.chatIdAlt).toBeUndefined();
       }
+      expect(await tableRows(table)).toEqual([{ lid: '999888777666', phone: '628333000333' }]);
     } finally {
       realEv.destroy();
+      await table.destroy();
     }
   });
 
@@ -2775,7 +2821,7 @@ describe('BaileysAdapter inbound fan-out', () => {
     baileys.default.mockReturnValueOnce({ ...fakeSock, ev: realEv });
 
     const onMessage = jest.fn<void, [IncomingMessage]>();
-    const adapter = newAdapter();
+    const { adapter, table, learned } = await newAdapterWithTable();
     try {
       await adapter.initialize({ onHistoryMessages: jest.fn(), onMessage });
       realEv.buffer();
@@ -2790,11 +2836,45 @@ describe('BaileysAdapter inbound fan-out', () => {
       }
       realEv.flush();
       await new Promise(r => setImmediate(r));
-      await new Promise(r => setImmediate(r));
+      await learned();
 
+      expect(await tableRows(table)).toEqual([]);
       expect(await liveChatId(realEv, onMessage)).toBe('999888777666@lid');
     } finally {
       realEv.destroy();
+      await table.destroy();
+    }
+  });
+
+  it.each([
+    ['the lid', '999888777666', '628333000333'],
+    ['the phone', '444333222111', '628111000111'],
+  ])('never fills over a mapping only the table holds for %s', async (_label, lid, phone) => {
+    const realEv = realEventBuffer();
+    const baileys = jest.requireMock<{ default: jest.Mock }>('@whiskeysockets/baileys');
+    baileys.default.mockReturnValueOnce({ ...fakeSock, ev: realEv });
+
+    const { adapter, table, learned } = await newAdapterWithTable();
+    try {
+      await adapter.initialize({ onHistoryMessages: jest.fn() });
+      // Written after boot, so no cache holds it: another session's write, or a row past the LRU.
+      await table.query(`INSERT INTO "lid_mappings" ("lid", "phone") VALUES (?, ?)`, [lid, phone]);
+      realEv.buffer();
+      realEv.emit('messaging-history.set', {
+        chats: [],
+        contacts: [],
+        messages: [],
+        lidPnMappings: [{ lid: '999888777666@lid', pn: '628111000111@s.whatsapp.net' }],
+        isLatest: true,
+      });
+      realEv.flush();
+      await new Promise(r => setImmediate(r));
+      await learned();
+
+      expect(await tableRows(table)).toEqual([{ lid, phone }]);
+    } finally {
+      realEv.destroy();
+      await table.destroy();
     }
   });
 

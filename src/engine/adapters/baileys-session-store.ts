@@ -1,6 +1,6 @@
 import type { Chat, Contact as BaileysContact, WAMessage, WAMessageKey } from '@whiskeysockets/baileys';
 import { ChatSummary, Contact } from '../interfaces/whatsapp-engine.interface';
-import { chatKind, parseWaId, toNeutralJid as canonicalizeWaId, userPart } from '../identity/wa-id';
+import { chatKind, isIndividualWid, parseWaId, toNeutralJid as canonicalizeWaId, userPart } from '../identity/wa-id';
 import type { LidMappingStore } from '../identity/lid-mapping-store.service';
 import { mergeTwinStates, type ChatStateStore, type ChatStateValue } from './baileys-chat-state-store.service';
 import { resolveNonNegativeIntEnv } from '../../config/configuration';
@@ -384,44 +384,42 @@ export class BaileysSessionStore {
 
   /**
    * Learn lid<->phone pairs that came from old history (buffered history sync). A pair can only fill
-   * a gap, never replace anything: it is stored when it is the batch's only pair for both its lid and
-   * its phone, and when neither side is mapped yet, in this session or in the persisted table. So
-   * however history chunks, history contacts and live `lid-mapping.update` events interleave, history
-   * cannot undo a mapping learned elsewhere. The cache is checked again after the table reads, so a
-   * live mapping learned meanwhile still wins. A table read that fails stores nothing.
+   * a gap, never replace anything. Both sides are validated and reduced to their digits first (the
+   * table's identity rule, so `@hosted.lid`/`@lid` and `@hosted`/`@s.whatsapp.net` spellings of one
+   * id are one id); a pair is learned only when it is the batch's only pair for its lid and for its
+   * phone, neither is mapped in this session, and the table accepts it as a fill
+   * ({@link LidMappingStore.fillIfAbsent}: the database refuses when either side already has a row).
+   * The session is checked again after the write, so a live mapping learned meanwhile still wins.
+   * Without a table that can fill, or on any error, nothing is learned.
    */
   async addHistoryLidMappings(mappings: { lid?: string; pn?: string }[]): Promise<void> {
     const phonesOf = new Map<string, Set<string>>();
     const lidsOf = new Map<string, Set<string>>();
     for (const { lid, pn } of mappings) {
-      if (!lid || !pn || parseWaId(lid).kind !== 'lid' || parseWaId(pn).kind !== 'user') continue;
-      phonesOf.set(lid, (phonesOf.get(lid) ?? new Set()).add(pn));
-      lidsOf.set(pn, (lidsOf.get(pn) ?? new Set()).add(lid));
+      if (!lid || !pn || !isIndividualWid(lid) || !isIndividualWid(pn)) continue;
+      const l = parseWaId(lid.trim());
+      const p = parseWaId(pn.trim());
+      if (l.kind !== 'lid' || p.kind !== 'user') continue;
+      phonesOf.set(l.userPart, (phonesOf.get(l.userPart) ?? new Set()).add(p.userPart));
+      lidsOf.set(p.userPart, (lidsOf.get(p.userPart) ?? new Set()).add(l.userPart));
     }
     for (const [lid, phones] of phonesOf) {
-      const [pn] = phones;
-      if (phones.size !== 1 || lidsOf.get(pn)?.size !== 1 || this.mapsEither(lid, pn)) continue;
+      const [phone] = phones;
+      if (phones.size !== 1 || lidsOf.get(phone)?.size !== 1 || this.sessionMapsEither(lid, phone)) continue;
       try {
-        const [stored, storedLids] = await Promise.all([
-          this.lidStore?.findPhoneForLid?.(lid),
-          this.lidStore?.findLidsForPhone?.(userPart(pn)),
-        ]);
-        if (stored || storedLids?.length) continue;
+        if (!(await this.lidStore?.fillIfAbsent?.(lid, phone, this.sessionId))) continue;
       } catch {
         continue;
       }
-      if (this.mapsEither(lid, pn)) continue;
-      this.lidToPn.set(lid, pn);
-      this.persistLidMapping(lid, pn);
+      if (this.sessionMapsEither(lid, phone)) continue;
+      this.lidToPn.set(`${lid}@lid`, `${phone}@s.whatsapp.net`);
     }
   }
 
-  /** Whether this lid or this phone already has a mapping, in this session or the table's cache. */
-  private mapsEither(lid: string, pn: string): boolean {
-    if (this.lidToPn.has(lid) || typeof this.lidStore?.getCached(userPart(lid)) === 'string') return true;
-    if (this.lidStore?.lidsForPhone(userPart(pn)).length) return true;
-    for (const [, phone] of this.lidToPn.entries()) {
-      if (phone === pn) return true;
+  /** Whether this session maps this lid, or maps any lid to this phone, in any spelling (digits). */
+  private sessionMapsEither(lid: string, phone: string): boolean {
+    for (const [l, p] of this.lidToPn.entries()) {
+      if (userPart(l) === lid || userPart(p) === phone) return true;
     }
     return false;
   }

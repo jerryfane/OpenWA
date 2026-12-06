@@ -1316,66 +1316,80 @@ describe('BaileysSessionStore', () => {
   });
 
   describe('addHistoryLidMappings (pairs from buffered history fill gaps only)', () => {
-    const tableWith = (phoneOfLid: Record<string, string>, failing = false) => ({
+    const LID_A = '111222333@lid';
+    const PN_A = '628111222@s.whatsapp.net';
+    /** A table that, like the real one, refuses a fill when either side already has a row. */
+    const tableWith = (rows: Record<string, string> = {}) => ({
+      rows,
       getCached: jest.fn(() => undefined),
       resolveLid: jest.fn(() => null),
       lidsForPhone: jest.fn(() => [] as string[]),
-      findPhoneForLid: jest.fn((jid: string) =>
-        failing ? Promise.reject(new Error('db down')) : Promise.resolve(phoneOfLid[userPart(jid)] ?? null),
-      ),
-      findLidsForPhone: jest.fn((phone: string) =>
-        Promise.resolve(Object.keys(phoneOfLid).filter(lid => phoneOfLid[lid] === phone)),
-      ),
       remember: jest.fn(() => Promise.resolve()),
+      fillIfAbsent: jest.fn((lid: string, phone: string) => {
+        if (lid in rows || Object.values(rows).includes(phone)) return Promise.resolve(false);
+        rows[lid] = phone;
+        return Promise.resolve(true);
+      }),
     });
 
-    it('stores a pair neither side of which is mapped yet', async () => {
-      const s = new BaileysSessionStore(tableWith({}), 'sess-1');
-      await s.addHistoryLidMappings([{ lid: '111@lid', pn: '628111@s.whatsapp.net' }]);
-      expect(s.toNeutralJid('111@lid')).toBe('628111@c.us');
+    it('learns a pair the table accepts as a fill, by digits', async () => {
+      const table = tableWith();
+      const s = new BaileysSessionStore(table, 'sess-1');
+      await s.addHistoryLidMappings([{ lid: '111222333:4@hosted.lid', pn: '628111222@hosted' }]);
+      expect(table.fillIfAbsent).toHaveBeenCalledWith('111222333', '628111222', 'sess-1');
+      expect(s.toNeutralJid(LID_A)).toBe('628111222@c.us');
+    });
+
+    it('learns nothing the table refuses', async () => {
+      const table = tableWith({ '111222333': '628999999' });
+      const s = new BaileysSessionStore(table, 'sess-1');
+      await s.addHistoryLidMappings([{ lid: LID_A, pn: PN_A }]);
+      expect(table.rows).toEqual({ '111222333': '628999999' });
+      expect(s.toNeutralJid(LID_A)).toBe(LID_A);
     });
 
     it.each([
-      ['the lid is mapped in this session', { lid: '111@lid', pn: '628999@s.whatsapp.net' }, {}],
-      ['the phone is mapped in this session', { lid: '222@lid', pn: '628111@s.whatsapp.net' }, {}],
-      ['the lid is mapped in the table', undefined, { '111': '628999' }],
-      ['the phone is mapped in the table', undefined, { '222': '628111' }],
-    ])('stores nothing when %s', async (_label, sessionPair, table: Record<string, string>) => {
-      const store = tableWith(table);
-      const s = new BaileysSessionStore(store, 'sess-1');
-      if (sessionPair) s.addLidMappings([sessionPair]);
-      store.remember.mockClear();
-      await s.addHistoryLidMappings([{ lid: '111@lid', pn: '628111@s.whatsapp.net' }]);
-      expect(store.remember).not.toHaveBeenCalled();
-      expect(s.toNeutralJid('111@lid')).not.toBe('628111@c.us');
+      ['its lid', { lid: '111222333@hosted.lid', pn: '628999999@s.whatsapp.net' }],
+      ['its phone', { lid: '444555666@lid', pn: '628111222@hosted' }],
+    ])('asks the table nothing when this session already maps %s', async (_label, sessionPair) => {
+      const table = tableWith();
+      const s = new BaileysSessionStore(table, 'sess-1');
+      s.addLidMappings([sessionPair]);
+      await s.addHistoryLidMappings([{ lid: LID_A, pn: PN_A }]);
+      expect(table.fillIfAbsent).not.toHaveBeenCalled();
+      expect(s.toNeutralJid(LID_A)).not.toBe('628111222@c.us');
     });
 
-    it('stores nothing for a lid or phone the batch pairs twice', async () => {
-      const store = tableWith({});
-      const s = new BaileysSessionStore(store, 'sess-1');
+    it.each([
+      ['one lid, spelled two ways, paired with two phones', '111222333@hosted.lid', '628999999@s.whatsapp.net'],
+      ['one phone, spelled two ways, paired with two lids', '444555666@lid', '628111222@hosted'],
+    ])('learns nothing from a batch with %s', async (_label, lid, pn) => {
+      const table = tableWith();
+      const s = new BaileysSessionStore(table, 'sess-1');
       await s.addHistoryLidMappings([
-        { lid: '111@lid', pn: '628111@s.whatsapp.net' },
-        { lid: '111@lid', pn: '628222@s.whatsapp.net' },
-        { lid: '333@lid', pn: '628333@s.whatsapp.net' },
-        { lid: '444@lid', pn: '628333@s.whatsapp.net' },
+        { lid: LID_A, pn: PN_A },
+        { lid, pn },
       ]);
-      expect(store.remember).not.toHaveBeenCalled();
+      expect(table.fillIfAbsent).not.toHaveBeenCalled();
     });
 
-    it('stores nothing when the table cannot be read', async () => {
-      const store = tableWith({}, true);
-      const s = new BaileysSessionStore(store, 'sess-1');
-      await s.addHistoryLidMappings([{ lid: '111@lid', pn: '628111@s.whatsapp.net' }]);
-      expect(store.remember).not.toHaveBeenCalled();
+    it('learns nothing when the table cannot fill', async () => {
+      const table = { ...tableWith(), fillIfAbsent: jest.fn(() => Promise.reject(new Error('db down'))) };
+      const s = new BaileysSessionStore(table, 'sess-1');
+      await s.addHistoryLidMappings([{ lid: LID_A, pn: PN_A }]);
+      expect(s.toNeutralJid(LID_A)).toBe(LID_A);
+      const noFill = { ...tableWith(), fillIfAbsent: undefined };
+      const t = new BaileysSessionStore(noFill, 'sess-1');
+      await t.addHistoryLidMappings([{ lid: LID_A, pn: PN_A }]);
+      expect(t.toNeutralJid(LID_A)).toBe(LID_A);
     });
 
-    it('keeps a live mapping learned while the table was being read', async () => {
-      const store = tableWith({});
-      const s = new BaileysSessionStore(store, 'sess-1');
-      const pending = s.addHistoryLidMappings([{ lid: '111@lid', pn: '628111@s.whatsapp.net' }]);
-      s.addLidMappings([{ lid: '111@lid', pn: '628999@s.whatsapp.net' }]);
+    it('keeps a live mapping learned while the table was filling', async () => {
+      const s = new BaileysSessionStore(tableWith(), 'sess-1');
+      const pending = s.addHistoryLidMappings([{ lid: LID_A, pn: PN_A }]);
+      s.addLidMappings([{ lid: LID_A, pn: '628999999@s.whatsapp.net' }]);
       await pending;
-      expect(s.toNeutralJid('111@lid')).toBe('628999@c.us');
+      expect(s.toNeutralJid(LID_A)).toBe('628999999@c.us');
     });
   });
 

@@ -1,4 +1,4 @@
-import { FindOperator, In, Repository } from 'typeorm';
+import { DataSource, FindOperator, In, Repository } from 'typeorm';
 import { LidMappingStoreService } from './lid-mapping-store.service';
 import { LidMapping } from './lid-mapping.entity';
 
@@ -760,5 +760,67 @@ describe('LidMappingStoreService — deterministic persisted lookups (authorizat
     const store = await newStore(repo);
     repo.find.mockRejectedValueOnce(new Error('no such table'));
     expect(await store.findLidsForPhone('628999')).toEqual(['111']);
+  });
+});
+
+describe('LidMappingStoreService.fillIfAbsent (real SQLite table)', () => {
+  let ds: DataSource;
+  const rows = (): Promise<{ lid: string; phone: string | null }[]> =>
+    ds.query(`SELECT "lid", "phone" FROM "lid_mappings" ORDER BY "lid"`);
+  /** A store whose mirror knows nothing: rows written after boot are held only by the table. */
+  const coldStore = async (seed: [string, string | null][] = []): Promise<LidMappingStoreService> => {
+    const store = new LidMappingStoreService(ds.getRepository(LidMapping));
+    await store.onModuleInit();
+    for (const [lid, phone] of seed) {
+      await ds.query(`INSERT INTO "lid_mappings" ("lid", "phone") VALUES (?, ?)`, [lid, phone]);
+    }
+    return store;
+  };
+
+  beforeEach(async () => {
+    ds = new DataSource({ type: 'better-sqlite3', database: ':memory:', entities: [LidMapping], synchronize: true });
+    await ds.initialize();
+  });
+  afterEach(() => ds.destroy());
+
+  it('fills a gap, then refuses another lid for the same phone', async () => {
+    const store = await coldStore();
+    expect(await store.fillIfAbsent('111', '628111', 'sess-1')).toBe(true);
+    expect(store.getCached('111')).toBe('628111');
+    expect(await store.fillIfAbsent('222', '628111')).toBe(false);
+    expect(await rows()).toEqual([{ lid: '111', phone: '628111' }]);
+  });
+
+  it.each([
+    ['the lid', [['111', '628999']], [{ lid: '111', phone: '628999' }]],
+    ['the phone', [['222', '628111']], [{ lid: '222', phone: '628111' }]],
+  ] as [string, [string, string][], unknown][])('refuses when only the table maps %s', async (_label, seed, after) => {
+    const store = await coldStore(seed);
+    expect(await store.fillIfAbsent('111', '628111')).toBe(false);
+    expect(await rows()).toEqual(after);
+    expect(store.getCached('111')).not.toBe('628111');
+  });
+
+  it('fills a lid the table holds only as unresolved', async () => {
+    const store = await coldStore([['111', null]]);
+    expect(await store.fillIfAbsent('111', '628111')).toBe(true);
+    expect(await rows()).toEqual([{ lid: '111', phone: '628111' }]);
+  });
+
+  it('stores nothing, and does not throw, when the table cannot be written', async () => {
+    const store = await coldStore();
+    await ds.query(`DROP TABLE "lid_mappings"`);
+    expect(await store.fillIfAbsent('111', '628111')).toBe(false);
+    expect(store.getCached('111')).toBeUndefined();
+  });
+
+  it('lets an overlapping live write win', async () => {
+    const store = await coldStore();
+    const fill = store.fillIfAbsent('111', '628111');
+    const live = store.remember('111', '628999', 'sess-1');
+    expect(await fill).toBe(false);
+    await live;
+    expect(store.getCached('111')).toBe('628999');
+    expect(await rows()).toEqual([{ lid: '111', phone: '628999' }]);
   });
 });

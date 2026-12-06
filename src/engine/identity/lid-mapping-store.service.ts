@@ -51,6 +51,12 @@ export interface LidMappingStore {
   findLidsForPhone?(phone: string): Promise<string[]>;
   /** Write-through, last-write-wins: update the cache + persist. A `null` phone records a negative result. */
   remember(lid: string, phone: string | null, sessionId?: string): Promise<void>;
+  /**
+   * Store lid -> phone only where nothing is known: the table holds no phone for this lid and no lid
+   * for this phone. The database decides in one statement, so a mapping no cache holds still blocks
+   * it. True when the table holds this pair afterwards; false on a conflict or any error.
+   */
+  fillIfAbsent?(lid: string, phone: string, sessionId?: string): Promise<boolean>;
 }
 
 /**
@@ -289,6 +295,53 @@ export class LidMappingStoreService implements LidMappingStore, OnModuleInit {
       if (left > 0) this.unsettledWrites.set(lid, left);
       else this.unsettledWrites.delete(lid);
     }
+  }
+
+  /**
+   * Fill-only write for pairs nobody vouches for as current (old history). One conditional upsert:
+   * no row may already hold this phone, and an existing row for the lid is filled only when it is a
+   * negative (`phone` NULL). The table, not the mirror, decides, so a mapping evicted from the LRU or
+   * written by another session still blocks the fill. A mapping this process holds or is still
+   * writing blocks it before the query and again before indexing, so a live `remember()` that
+   * overlaps wins. Any error stores nothing.
+   */
+  async fillIfAbsent(lid: string, phone: string, sessionId?: string): Promise<boolean> {
+    if (!lid || !phone || this.holdsEither(lid, phone)) return false;
+    this.unsettledWrites.set(lid, (this.unsettledWrites.get(lid) ?? 0) + 1);
+    if (this.pendingLookups.has(lid)) this.racedLookups.add(lid);
+    let stored = false;
+    try {
+      const driver = this.repo.manager.connection.driver;
+      const q = (name: string) => driver.escape(name);
+      const table = this.repo.metadata.tablePath.split('.').map(q).join('.');
+      // Postgres cannot type a bare parameter used both as a selected value and in a comparison,
+      // so each one is cast; CAST(... AS varchar) is plain text affinity in SQLite.
+      const [sql, params] = driver.escapeQueryWithParameters(
+        `INSERT INTO ${table} (${q('lid')}, ${q('phone')}, ${q('sessionId')}, ${q('updatedAt')}) ` +
+          `SELECT CAST(:lid AS varchar), CAST(:phone AS varchar), CAST(:sessionId AS varchar), CURRENT_TIMESTAMP ` +
+          `WHERE NOT EXISTS (SELECT 1 FROM ${table} WHERE ${q('phone')} = CAST(:phone AS varchar)) ` +
+          `ON CONFLICT (${q('lid')}) DO UPDATE SET ${q('phone')} = excluded.${q('phone')}, ` +
+          `${q('sessionId')} = excluded.${q('sessionId')}, ${q('updatedAt')} = excluded.${q('updatedAt')} ` +
+          `WHERE ${table}.${q('phone')} IS NULL`,
+        { lid, phone, sessionId: sessionId ?? null },
+      );
+      await this.repo.query(sql, params);
+      stored = (await this.repo.findOne({ where: { lid } }))?.phone === phone;
+    } catch (err) {
+      this.logger.warn(`Could not fill a lid->phone mapping: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      const left = (this.unsettledWrites.get(lid) ?? 1) - 1;
+      if (left > 0) this.unsettledWrites.set(lid, left);
+      else this.unsettledWrites.delete(lid);
+    }
+    if (!stored || this.holdsEither(lid, phone)) return false;
+    this.index(lid, phone);
+    return true;
+  }
+
+  /** Whether this process holds or is writing a phone for the lid, or holds a lid for the phone. */
+  private holdsEither(lid: string, phone: string): boolean {
+    return typeof this.lidToPhone.get(lid) === 'string' || this.unsettledWrites.has(lid) || this.phoneToLids.has(phone);
   }
 
   /**
