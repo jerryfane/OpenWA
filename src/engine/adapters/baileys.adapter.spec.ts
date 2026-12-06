@@ -2622,11 +2622,12 @@ describe('BaileysAdapter inbound fan-out', () => {
       await new Promise(r => setImmediate(r));
 
       expect(onHistoryMessages).toHaveBeenCalledTimes(1);
+      // The pairs only resolve the alternates: nothing was stored, so the primary stays as sent.
       const [dm, grp] = onHistoryMessages.mock.calls[0][0];
-      expect(dm.chatId).toBe('628111000111@c.us');
-      expect(dm.chatIdAlt).toBe('999888777666@lid');
-      expect(grp.author).toBe('628222000222@c.us');
-      expect(grp.authorAlt).toBe('555444333222@lid');
+      expect(dm.chatId).toBe('999888777666@lid');
+      expect(dm.chatIdAlt).toBe('628111000111@c.us');
+      expect(grp.author).toBe('555444333222@lid');
+      expect(grp.authorAlt).toBe('628222000222@c.us');
     } finally {
       realEv.destroy();
     }
