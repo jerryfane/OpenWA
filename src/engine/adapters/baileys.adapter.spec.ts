@@ -2686,6 +2686,65 @@ describe('BaileysAdapter inbound fan-out', () => {
     }
   });
 
+  it('never stores identity mappings from buffered history pairs', async () => {
+    const realEv = realEventBuffer();
+    const baileys = jest.requireMock<{ default: jest.Mock }>('@whiskeysockets/baileys');
+    baileys.default.mockReturnValueOnce({ ...fakeSock, ev: realEv });
+
+    const onHistoryMessages = jest.fn<void, [IncomingMessage[]]>();
+    const onMessage = jest.fn<void, [IncomingMessage]>();
+    const adapter = newAdapter();
+    try {
+      await adapter.initialize({ onHistoryMessages, onMessage });
+      // The live mapping is known before the sync starts.
+      realEv.emit('lid-mapping.update', { lid: '999888777666@lid', pn: '628333000333@s.whatsapp.net' });
+      realEv.buffer();
+      for (const [id, pn] of [
+        ['CHUNK-1', '628111000111@s.whatsapp.net'],
+        ['CHUNK-2', '628222000222@s.whatsapp.net'],
+      ]) {
+        realEv.emit('messaging-history.set', {
+          chats: [],
+          contacts: [],
+          messages: [
+            {
+              key: { id, remoteJid: '999888777666@lid', fromMe: false },
+              message: { conversation: id },
+              messageTimestamp: 1700000001,
+            },
+          ],
+          lidPnMappings: [{ lid: '999888777666@lid', pn }],
+          isLatest: id === 'CHUNK-2',
+        });
+      }
+      realEv.flush();
+      await new Promise(r => setImmediate(r));
+      await new Promise(r => setImmediate(r));
+
+      realEv.emit('messages.upsert', {
+        type: 'notify',
+        messages: [
+          {
+            key: { remoteJid: '999888777666@lid', fromMe: false, id: 'LIVE-DM' },
+            message: { conversation: 'live' },
+            messageTimestamp: Math.floor(Date.now() / 1000),
+          },
+        ],
+      });
+      await new Promise(r => setImmediate(r));
+
+      expect(onMessage.mock.calls[0][0].chatId).toBe('628333000333@c.us');
+      const backfilled = onHistoryMessages.mock.calls.flatMap(c => c[0]);
+      expect(backfilled.map(m => m.id).sort()).toEqual(['CHUNK-1', 'CHUNK-2']);
+      for (const m of backfilled) {
+        expect(m.chatId).toBe('628333000333@c.us');
+        expect(m.chatIdAlt).toBeUndefined();
+      }
+    } finally {
+      realEv.destroy();
+    }
+  });
+
   it('still processes an append upsert timestamped after this connection opened (reconnect edge case, #703)', async () => {
     // Baileys can tag a genuinely new message 'append' when it arrives in the same window as a
     // reconnect's state-sync handshake; only the message's own timestamp vs. connectedAt should
