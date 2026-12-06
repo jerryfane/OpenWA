@@ -123,4 +123,55 @@ describe('AddMessageAltColumns migration', () => {
     await migration.down(runner);
     await runner.release();
   });
+
+  it('never selects raw metadata and skips already-enriched DM and keyless rows on subsequent boots', async () => {
+    const runner = ds.createQueryRunner();
+    await runner.query(`DELETE FROM "messages"`);
+    await runner.query(`ALTER TABLE "messages" ADD COLUMN "chatIdAlt" varchar NULL`);
+    await runner.query(`ALTER TABLE "messages" ADD COLUMN "authorAlt" varchar NULL`);
+
+    const bigPayload = 'x'.repeat(2048);
+    // 1) Already-enriched DM (chatIdAlt set, authorAlt NULL, no authorAlt key in metadata)
+    // 2) Keyless row (no chatIdAlt/authorAlt keys in metadata)
+    // 3) Pending DM row that actually needs backfill
+    await runner.query(
+      `INSERT INTO "messages" ("id", "sessionId", "chatId", "chatIdAlt", "author", "authorAlt", "from", "to", "metadata") VALUES
+        ('m-done-dm', 's1', '111@lid', '628111@c.us', NULL, NULL, '111@lid', 'me@c.us', ?),
+        ('m-keyless', 's1', '222@c.us', NULL, NULL, NULL, '222@c.us', 'me@c.us', ?),
+        ('m-pending', 's1', '333@lid', NULL, NULL, NULL, '333@lid', 'me@c.us', ?)`,
+      [
+        JSON.stringify({ chatIdAlt: '628111@c.us', inlineMedia: bigPayload }),
+        JSON.stringify({ inlineMedia: bigPayload }),
+        JSON.stringify({ chatIdAlt: '628333@c.us', inlineMedia: bigPayload }),
+      ],
+    );
+
+    const selectSqls: string[] = [];
+    const origQuery = runner.query.bind(runner);
+    const spy = jest.spyOn(runner, 'query').mockImplementation((sql, ...rest) => {
+      if (/^\s*SELECT\b/i.test(sql)) {
+        selectSqls.push(sql);
+      }
+      return origQuery(sql, ...rest);
+    });
+
+    try {
+      const first = await backfillMessageAltColumns(runner, 2);
+      expect(first.scanned).toBe(1);
+      expect(first.updated).toBe(1);
+      expect(selectSqls.length).toBeGreaterThan(0);
+      for (const sql of selectSqls) {
+        // Must extract only the alt values in SQL, never select raw "metadata" into Node.
+        const selectList = sql.slice(0, sql.search(/\bFROM\b/i));
+        expect(selectList).not.toMatch(/(?:^|,|\s)"metadata"(?:\s|,|$)/);
+      }
+
+      // Subsequent boot must scan 0 rows (already-enriched DM with NULL authorAlt must not qualify).
+      const second = await backfillMessageAltColumns(runner, 2);
+      expect(second).toEqual({ scanned: 0, updated: 0, skipped: 0 });
+    } finally {
+      spy.mockRestore();
+      await runner.release();
+    }
+  });
 });

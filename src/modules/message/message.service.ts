@@ -402,33 +402,28 @@ export class MessageService implements PluginMessagePort {
       // `author`, nor `authorAlt` is indexed - the predicate applies within the narrowed scan.
       const froms = await this.resolveJidCandidates(from);
       const isPerson = isPersonFilter(from);
-      // `chatIdAlt` matching is strictly opt-in (`allowAltMatch`) so chat-scoped keys cannot widen
-      // access to unmapped LID chats. `authorAlt` matching in this ANDed predicate stays enabled
-      // when the query is already confined to a `chatId` (a scoped key's `chatId` is already
-      // enforced by ChatScopeService.requireChat + ApiKeyGuard, so matching `authorAlt` inside an
-      // authorized group cannot admit any row outside that chat); if a restricted caller queries
-      // without `chatId` (`allowAltMatch: false` and no `chatId`), `authorAlt` stays off too.
+      // `chatIdAlt` matching in the chat predicate stays strictly opt-in (`allowAltMatch`) so
+      // chat-scoped keys cannot widen access to unmapped LID chats. Inside this ANDed `from`
+      // predicate, both `authorAlt` (group sender) and incoming-DM `chatIdAlt` (where the sender
+      // is the chat) are allowed whenever the query is already confined to an authorized `chatId`
+      // (enforced by ChatScopeService.requireChat + ApiKeyGuard, so neither can admit rows outside
+      // that chat); when a restricted caller queries without `chatId` (`allowAltMatch: false` and
+      // no `chatId`), both stay off.
       // Alt predicates use only the requested JID's own normalized spellings (no directory
       // expansion) so a reassigned phone cannot traverse LID B -> P -> LID A.
-      const matchAuthorAlt = Boolean(isPerson && (allowAltMatch || chatId));
-      const matchIncomingChatIdAlt = Boolean(isPerson && allowAltMatch);
-      if (matchAuthorAlt || matchIncomingChatIdAlt) {
+      const matchSenderAlt = Boolean(isPerson && (allowAltMatch || chatId));
+      if (matchSenderAlt) {
         const fromAlts = await this.resolveOwnJidSpellings(from);
-        const clauses = ['message.from IN (:...froms)', 'message.author IN (:...authorFroms)'];
-        const params: Record<string, unknown> = {
-          froms,
-          authorFroms: froms,
-        };
-        if (matchAuthorAlt) {
-          clauses.push('message.authorAlt IN (:...authorAltFroms)');
-          params.authorAltFroms = fromAlts;
-        }
-        if (matchIncomingChatIdAlt) {
-          clauses.push('(message.direction = :incomingDirection AND message.chatIdAlt IN (:...chatAltFroms))');
-          params.chatAltFroms = fromAlts;
-          params.incomingDirection = MessageDirection.INCOMING;
-        }
-        query.andWhere(`(${clauses.join(' OR ')})`, params);
+        query.andWhere(
+          '(message.from IN (:...froms) OR message.author IN (:...authorFroms) OR message.authorAlt IN (:...authorAltFroms) OR (message.direction = :incomingDirection AND message.chatIdAlt IN (:...chatAltFroms)))',
+          {
+            froms,
+            authorFroms: froms,
+            authorAltFroms: fromAlts,
+            chatAltFroms: fromAlts,
+            incomingDirection: MessageDirection.INCOMING,
+          },
+        );
       } else {
         query.andWhere('(message.from IN (:...froms) OR message.author IN (:...authorFroms))', {
           froms,

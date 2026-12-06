@@ -252,5 +252,32 @@ describe('messages table importer: chatIdAlt and authorAlt', () => {
     } as never);
     expect(badMeta[4]).toBeNull();
     expect(badMeta[7]).toBeNull();
+
+    // Current-format archive rows (at least one alt column present, even as null) never parse
+    // metadata and still apply the shared non-empty, NUL-free validation to explicit values.
+    const parseSpy = jest.spyOn(JSON, 'parse');
+    try {
+      const currentNulls = messages.map({
+        ...base,
+        chatIdAlt: null,
+        authorAlt: null,
+        metadata: '{"chatIdAlt":"should-not-be-parsed@c.us"}',
+      } as never);
+      expect(currentNulls[4]).toBeNull();
+      expect(currentNulls[7]).toBeNull();
+      expect(parseSpy).not.toHaveBeenCalled();
+
+      const invalidExplicit = messages.map({
+        ...base,
+        chatIdAlt: '628111\u0000bad@c.us',
+        authorAlt: '',
+        metadata: '{"chatIdAlt":"should-not-be-parsed@c.us"}',
+      } as never);
+      expect(invalidExplicit[4]).toBeNull();
+      expect(invalidExplicit[7]).toBeNull();
+      expect(parseSpy).not.toHaveBeenCalled();
+    } finally {
+      parseSpy.mockRestore();
+    }
   });
 });

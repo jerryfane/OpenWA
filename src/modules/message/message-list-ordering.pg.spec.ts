@@ -5,6 +5,7 @@ import { randomUUID } from 'crypto';
 import { DataSource, Repository } from 'typeorm';
 import { MessageService } from './message.service';
 import { Message, MessageDirection } from './entities/message.entity';
+import { AddMessageAltColumns1787000000000 } from '../../database/migrations/1787000000000-AddMessageAltColumns';
 import type { EngineRegistry } from '../../engine/engine-registry.service';
 import type { MessageProjector } from '../session/message-projector.service';
 import type { HookManager } from '../../core/hooks';
@@ -60,17 +61,23 @@ const POSTGRES_ENABLED = process.env.DATABASE_TYPE === 'postgres';
     await ds.query(
       `CREATE TABLE "messages" (` +
         `"id" varchar PRIMARY KEY NOT NULL, "sessionId" varchar NOT NULL, "waMessageId" varchar, ` +
-        `"chatId" varchar NOT NULL, "chatIdAlt" varchar, "chatName" varchar, "author" varchar, "authorAlt" varchar, ` +
+        `"chatId" varchar NOT NULL, "chatName" varchar, "author" varchar, ` +
         `"from" varchar NOT NULL, "to" varchar NOT NULL, "body" text, "type" varchar NOT NULL DEFAULT 'text', ` +
         `"direction" varchar NOT NULL DEFAULT 'outgoing', "timestamp" bigint, "metadata" text, ` +
         `"mediaPath" varchar, "mediaMimetype" varchar, "status" varchar NOT NULL DEFAULT 'sent', ` +
         `"createdAt" timestamp NOT NULL DEFAULT now())`,
     );
     await ds.query(`CREATE INDEX "IDX_sess_created" ON "messages" ("sessionId", "createdAt")`);
-    await ds.query(`CREATE INDEX "IDX_messages_sessionId_chatIdAlt" ON "messages" ("sessionId", "chatIdAlt")`);
     await ds.query(`CREATE INDEX "IDX_created" ON "messages" ("createdAt")`);
     await ds.query(`CREATE INDEX "IDX_chat" ON "messages" ("chatId")`);
     await ds.query(`CREATE INDEX "IDX_status" ON "messages" ("status")`);
+
+    const runner = ds.createQueryRunner();
+    try {
+      await new AddMessageAltColumns1787000000000().up(runner);
+    } finally {
+      await runner.release();
+    }
 
     repository = ds.getRepository(Message);
 

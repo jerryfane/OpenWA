@@ -1,5 +1,5 @@
 import { ConfigService } from '@nestjs/config';
-import { Repository, In, IsNull } from 'typeorm';
+import { Repository, In } from 'typeorm';
 import { QueryDeepPartialEntity } from 'typeorm';
 import { Message, MessageDirection, MessageStatus } from '../message/entities/message.entity';
 import { buildMessageMetadata } from './message-row.mapper';
@@ -7,6 +7,95 @@ import { resolveFeatureFlags } from '../../config/feature-flags';
 import { IncomingMessage } from '../../engine/interfaces/whatsapp-engine.interface';
 import { LoggerService } from '../../common/services/logger.service';
 import { resolveMessageRetentionCutoff } from '../message/message-retention.service';
+import { resolveJidCandidates } from '../../engine/identity/jid-candidates';
+
+interface AltPairEntry {
+  waMessageId: string;
+  primary: string;
+  alt: string;
+}
+
+interface ResolvedAltPairEntry extends AltPairEntry {
+  primarySpellings: string[];
+  altSpellings: string[];
+}
+
+const ALT_FILL_CHUNK = 40;
+
+/**
+ * Idempotently fills a NULL alternate column (`chatIdAlt` or `authorAlt`) on existing rows for a
+ * batch of history messages carrying `(primary, alt)` pairs.
+ *
+ * The stored alternate is chosen relative to the **stored** primary column (`chatId` or `author`),
+ * not the replay's primary: if stored primary matches one member's own normalized spellings (no
+ * directory expansion), the other member is stored. This guarantees the stored alternate is never
+ * a self-alternate (LID/LID), never overwrites a non-NULL value, never touches content/other
+ * columns, and is race-free even when live delivery wins the `orIgnore()` insert.
+ */
+async function fillHistoryAltColumn(
+  messageRepository: Repository<Message>,
+  sessionId: string,
+  primaryColumn: 'chatId' | 'author',
+  altColumn: 'chatIdAlt' | 'authorAlt',
+  entries: AltPairEntry[],
+  isLive: () => boolean,
+): Promise<void> {
+  if (entries.length === 0) return;
+
+  const resolved: ResolvedAltPairEntry[] = [];
+  for (const entry of entries) {
+    const primarySpellings = await resolveJidCandidates(entry.primary);
+    const altSpellings = await resolveJidCandidates(entry.alt);
+    const altSet = new Set(altSpellings);
+    // Skip degenerate pairs whose own spellings overlap so a row can never store itself as alt.
+    if (primarySpellings.some(s => altSet.has(s))) {
+      continue;
+    }
+    resolved.push({ ...entry, primarySpellings, altSpellings });
+  }
+  if (resolved.length === 0) return;
+
+  const isPostgres = messageRepository.manager?.connection?.options?.type === 'postgres';
+
+  for (let i = 0; i < resolved.length; i += ALT_FILL_CHUNK) {
+    if (!isLive()) break;
+    const batch = resolved.slice(i, i + ALT_FILL_CHUNK);
+    const params: unknown[] = [];
+    const bind = (value: unknown): string => {
+      params.push(value);
+      return isPostgres ? `$${params.length}` : '?';
+    };
+
+    const whenClauses = batch.map(item => {
+      const waIdParam = bind(item.waMessageId);
+      const pIn = item.primarySpellings.map(bind).join(', ');
+      const altParam = bind(item.alt);
+      const aIn = item.altSpellings.map(bind).join(', ');
+      const primaryParam = bind(item.primary);
+      return (
+        `WHEN ${waIdParam} THEN CASE ` +
+        `WHEN "${primaryColumn}" IN (${pIn}) THEN ${altParam} ` +
+        `WHEN "${primaryColumn}" IN (${aIn}) THEN ${primaryParam} ` +
+        `END`
+      );
+    });
+
+    const sessionParam = bind(sessionId);
+    const waIdsIn = batch.map(item => bind(item.waMessageId)).join(', ');
+    const unionSpellings = [...new Set(batch.flatMap(item => [...item.primarySpellings, ...item.altSpellings]))];
+    const primaryIn = unionSpellings.map(bind).join(', ');
+
+    await messageRepository.query(
+      `UPDATE "messages" ` +
+        `SET "${altColumn}" = CASE "waMessageId" ${whenClauses.join(' ')} END ` +
+        `WHERE "sessionId" = ${sessionParam} ` +
+        `AND "waMessageId" IN (${waIdsIn}) ` +
+        `AND "${altColumn}" IS NULL ` +
+        `AND "${primaryColumn}" IN (${primaryIn})`,
+      params,
+    );
+  }
+}
 
 /**
  * Persist pre-connection history into the `messages` table for the chat view, without webhook/hook/ws
@@ -50,39 +139,15 @@ export async function persistHistoryMessages(
   let inserted = 0;
   for (let i = 0; i < ids.length; i += CHUNK) {
     const chunkIds = ids.slice(i, i + CHUNK);
-    // Explicitly select `chatIdAlt` and `authorAlt` (both are `select: false` on Message) so we can
-    // enrich already-stored rows whose alt columns are still NULL.
     const existing = await messageRepository.find({
       where: { sessionId: id, waMessageId: In(chunkIds) },
-      select: { waMessageId: true, chatIdAlt: true, authorAlt: true },
+      select: { waMessageId: true },
     });
     // A delete() can retire the engine while a large batch works through its chunks; its transaction
     // has then already cleared this session's messages, and a row inserted after it (no FK) would
     // never be reaped. Same re-check the live inbound path makes after its awaits.
     if (!isLive()) break;
     const seen = new Set(existing.map(r => r.waMessageId));
-    // Enrich already-stored rows whose alt columns are still NULL (e.g. live delivery stored a
-    // LID message before history sync supplied its phone alternate). Never overwrite non-null
-    // values and never touch content or other columns.
-    for (const row of existing) {
-      if (!isLive()) break;
-      const m = byId.get(row.waMessageId);
-      if (!m) continue;
-      if (!row.chatIdAlt && m.chatIdAlt) {
-        await messageRepository.update(
-          { sessionId: id, waMessageId: row.waMessageId, chatIdAlt: IsNull() },
-          { chatIdAlt: m.chatIdAlt },
-        );
-      }
-      const incomingAuthorAlt = m.fromMe ? undefined : m.authorAlt;
-      if (!row.authorAlt && incomingAuthorAlt) {
-        await messageRepository.update(
-          { sessionId: id, waMessageId: row.waMessageId, authorAlt: IsNull() },
-          { authorAlt: incomingAuthorAlt },
-        );
-      }
-    }
-    if (!isLive()) break;
     const rows = chunkIds
       .filter(x => !seen.has(x))
       .map(x => {
@@ -124,6 +189,23 @@ export async function persistHistoryMessages(
         .execute();
       inserted += rows.length;
     }
+    if (!isLive()) break;
+
+    // Run one idempotent fill pass for every message in this chunk carrying an alt pair (whether
+    // inserted, skipped by dedup, or beaten in an `orIgnore()` race by live delivery).
+    const chatEntries: AltPairEntry[] = [];
+    const authorEntries: AltPairEntry[] = [];
+    for (const waId of chunkIds) {
+      const m = byId.get(waId)!;
+      if (m.chatId && m.chatIdAlt) {
+        chatEntries.push({ waMessageId: m.id, primary: m.chatId, alt: m.chatIdAlt });
+      }
+      if (!m.fromMe && m.author && m.authorAlt) {
+        authorEntries.push({ waMessageId: m.id, primary: m.author, alt: m.authorAlt });
+      }
+    }
+    await fillHistoryAltColumn(messageRepository, id, 'chatId', 'chatIdAlt', chatEntries, isLive);
+    await fillHistoryAltColumn(messageRepository, id, 'author', 'authorAlt', authorEntries, isLive);
   }
   if (inserted) {
     logger.log(`Persisted ${inserted} history message(s)`, {

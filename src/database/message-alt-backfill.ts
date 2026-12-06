@@ -11,10 +11,22 @@ export interface MessageAltBackfillResult {
   skipped: number;
 }
 
-function readAltString(bag: Record<string, unknown>, key: 'chatIdAlt' | 'authorAlt'): string | null {
-  const value = bag[key];
+const PG_NUL_SENTINEL = '__OPENWA_NUL__';
+
+export function normalizeAltString(value: unknown): string | null {
   if (typeof value !== 'string' || value.length === 0 || value.includes('\0')) return null;
   return value;
+}
+
+function parseJsonTokenAlt(token: unknown): string | null {
+  if (typeof token !== 'string' || token.length === 0) return null;
+  try {
+    const parsed: unknown = JSON.parse(token);
+    if (typeof parsed === 'string' && parsed.includes(PG_NUL_SENTINEL)) return null;
+    return normalizeAltString(parsed);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -37,8 +49,8 @@ export function extractMessageAltFromMetadata(metadata: unknown): MessageAltValu
   }
   const bag = parsed as Record<string, unknown>;
   return {
-    chatIdAlt: readAltString(bag, 'chatIdAlt'),
-    authorAlt: readAltString(bag, 'authorAlt'),
+    chatIdAlt: normalizeAltString(bag.chatIdAlt),
+    authorAlt: normalizeAltString(bag.authorAlt),
   };
 }
 
@@ -84,20 +96,25 @@ async function applyAltUpdateChunk(
 }
 
 /**
- * Idempotently backfills `messages.chatIdAlt` and `messages.authorAlt` from `messages.metadata` in
- * TypeScript (same code path for SQLite and PostgreSQL).
+ * Idempotently backfills `messages.chatIdAlt` and `messages.authorAlt` from `messages.metadata`
+ * with bounded memory (never loads whole `metadata` into Node).
  *
- * Keyset-paginates over `id`, parses `metadata` with `JSON.parse` (matching `simple-json` semantics
- * so valid metadata containing escaped NULs such as `\u0000` in a quote body never trips Postgres's
- * `jsonb` 22P05 error), takes only non-empty NUL-free strings, and batch-updates NULL columns
- * without ever overwriting existing non-null values. Unparseable rows are skipped, never aborting.
+ * Keyset-paginates over `id`, qualifies only rows whose applicable alternate is NULL AND whose
+ * metadata contains that key (so an already-enriched DM without `authorAlt` never qualifies on
+ * subsequent boots), extracts only the two small alt values in SQL:
+ * - SQLite: `json_extract(metadata, '$.chatIdAlt')` / `'$.authorAlt'` guarded by
+ *   `json_valid(metadata)` and `json_type(metadata) = 'object'`;
+ * - PostgreSQL: `(metadata::json -> 'chatIdAlt')::text` / `'authorAlt'` (`json`, not `jsonb`,
+ *   so `\u0000` inside unrelated fields like `quote.body` is accepted) guarded by a `{...}` shape
+ *   prefilter (`left(btrim(metadata), 1) = '{' AND right(btrim(metadata), 1) = '}'`), returning
+ *   the raw JSON token which is `JSON.parse`d and validated (non-empty, NUL-free string) in JS.
  *
  * Lives outside `src/database/migrations/` because TypeORM's migration glob loader instantiates
  * every exported function in `migrations/` as a constructor.
  */
 export async function backfillMessageAltColumns(
   executor: QueryRunner | DataSource,
-  batchSize = 500,
+  batchSize = 200,
 ): Promise<MessageAltBackfillResult> {
   const dbType = 'dataSource' in executor ? executor.dataSource.options.type : executor.options.type;
   const isPostgres = dbType === 'postgres';
@@ -108,12 +125,35 @@ export async function backfillMessageAltColumns(
   let skipped = 0;
   let lastId: string | null = null;
 
+  // PostgreSQL's `json -> key` operator still unescapes string tokens during parsing and throws
+  // SQLSTATE 22P05 (`\u0000 cannot be converted to text`) if any string in the object contains an
+  // escaped NUL (`\u0000`, e.g. inside `quote.body`). Neutralizing odd-backslash `\u0000` escapes
+  // into a sentinel before `::json -> ...` keeps the statement running for rows with NULs in
+  // unrelated fields while still letting JS detect and skip a NUL inside the alt value itself.
+  const pgSafeJson = `regexp_replace("metadata", '(?<!\\\\)((?:\\\\\\\\)*)\\\\u0000', '\\1${PG_NUL_SENTINEL}', 'g')::json`;
+  const extractColumns = isPostgres
+    ? `CASE
+         WHEN "chatIdAlt" IS NULL AND left(btrim("metadata"), 1) = '{' AND right(btrim("metadata"), 1) = '}'
+         THEN (${pgSafeJson} -> 'chatIdAlt')::text
+       END AS "extractedChatIdAlt",
+       CASE
+         WHEN "authorAlt" IS NULL AND left(btrim("metadata"), 1) = '{' AND right(btrim("metadata"), 1) = '}'
+         THEN (${pgSafeJson} -> 'authorAlt')::text
+       END AS "extractedAuthorAlt"`
+    : `CASE
+         WHEN "chatIdAlt" IS NULL AND json_valid("metadata") AND json_type("metadata") = 'object'
+         THEN json_extract("metadata", '$.chatIdAlt')
+       END AS "extractedChatIdAlt",
+       CASE
+         WHEN "authorAlt" IS NULL AND json_valid("metadata") AND json_type("metadata") = 'object'
+         THEN json_extract("metadata", '$.authorAlt')
+       END AS "extractedAuthorAlt"`;
+
   for (;;) {
     const params: unknown[] = [];
     const whereParts = [
       `"metadata" IS NOT NULL`,
-      `("chatIdAlt" IS NULL OR "authorAlt" IS NULL)`,
-      `("metadata" LIKE '%"chatIdAlt"%' OR "metadata" LIKE '%"authorAlt"%')`,
+      `(("chatIdAlt" IS NULL AND "metadata" LIKE '%"chatIdAlt"%') OR ("authorAlt" IS NULL AND "metadata" LIKE '%"authorAlt"%'))`,
     ];
     if (lastId !== null) {
       params.push(lastId);
@@ -123,7 +163,7 @@ export async function backfillMessageAltColumns(
     const limitPlaceholder = isPostgres ? `$${params.length}` : '?';
 
     const rows = (await executor.query(
-      `SELECT "id", "chatIdAlt", "authorAlt", "metadata"
+      `SELECT "id", "chatIdAlt", "authorAlt", ${extractColumns}
        FROM "messages"
        WHERE ${whereParts.join(' AND ')}
        ORDER BY "id" ASC
@@ -133,7 +173,8 @@ export async function backfillMessageAltColumns(
       id: string;
       chatIdAlt: string | null;
       authorAlt: string | null;
-      metadata: string | null;
+      extractedChatIdAlt: unknown;
+      extractedAuthorAlt: unknown;
     }>;
 
     if (rows.length === 0) break;
@@ -142,9 +183,18 @@ export async function backfillMessageAltColumns(
     for (const row of rows) {
       lastId = row.id;
       scanned += 1;
-      const extracted = extractMessageAltFromMetadata(row.metadata);
-      const chatIdAlt = row.chatIdAlt == null ? extracted.chatIdAlt : null;
-      const authorAlt = row.authorAlt == null ? extracted.authorAlt : null;
+      const chatIdAlt =
+        row.chatIdAlt == null
+          ? isPostgres
+            ? parseJsonTokenAlt(row.extractedChatIdAlt)
+            : normalizeAltString(row.extractedChatIdAlt)
+          : null;
+      const authorAlt =
+        row.authorAlt == null
+          ? isPostgres
+            ? parseJsonTokenAlt(row.extractedAuthorAlt)
+            : normalizeAltString(row.extractedAuthorAlt)
+          : null;
       if (chatIdAlt === null && authorAlt === null) {
         skipped += 1;
         continue;

@@ -1752,6 +1752,59 @@ describe('MessageService.getMessages row-scoped alt-column filtering (SQLite)', 
     expect(scopedNoChat.total).toBe(0);
   });
 
+  it('matches incoming-DM chatIdAlt in the ANDed from predicate when confined to an authorized LID chat, while keeping chatIdAlt off in the chat predicate', async () => {
+    await repo.save([
+      repo.create({
+        sessionId: 'sess-1',
+        waMessageId: 'dm-in',
+        chatId: LID,
+        chatIdAlt: PHONE,
+        from: LID,
+        to: 'me@c.us',
+        body: 'incoming dm from lid',
+        direction: MessageDirection.INCOMING,
+      }),
+      repo.create({
+        sessionId: 'sess-1',
+        waMessageId: 'dm-out',
+        chatId: LID,
+        chatIdAlt: PHONE,
+        from: 'me@c.us',
+        to: LID,
+        body: 'outgoing dm to lid',
+        direction: MessageDirection.OUTGOING,
+      }),
+      repo.create({
+        sessionId: 'sess-1',
+        waMessageId: 'other-dm-in',
+        chatId: OTHER_LID,
+        chatIdAlt: PHONE,
+        from: OTHER_LID,
+        to: 'me@c.us',
+        body: 'other chat',
+        direction: MessageDirection.INCOMING,
+      }),
+    ]);
+
+    // Scoped key authorized for exact LID passes allowAltMatch: false + chatId: LID + from: PHONE.
+    // Must match the incoming DM row inside LID, not the outgoing row and not other chats.
+    const scopedDm = await service.getMessages('sess-1', {
+      chatId: LID,
+      from: PHONE,
+      allowAltMatch: false,
+    });
+    expect(scopedDm.messages.map(m => m.waMessageId)).toEqual(['dm-in']);
+    expect(scopedDm.total).toBe(1);
+
+    // Chat predicate must still keep chatIdAlt off for scoped keys.
+    const scopedChatByPhone = await service.getMessages('sess-1', {
+      chatId: PHONE,
+      allowAltMatch: false,
+    });
+    expect(scopedChatByPhone.messages).toEqual([]);
+    expect(scopedChatByPhone.total).toBe(0);
+  });
+
   it('defaults allowAltMatch to false (opt-in) so callers must explicitly enable chatIdAlt matching', async () => {
     await repo.save([
       repo.create({

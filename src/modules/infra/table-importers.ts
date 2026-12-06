@@ -1,6 +1,6 @@
 import { NulFreeTransformer } from '../../common/transformers/nul-free.transformer';
 import { isSafeSessionName } from '../../common/utils/path-safety';
-import { extractMessageAltFromMetadata } from '../../database/message-alt-backfill';
+import { extractMessageAltFromMetadata, normalizeAltString } from '../../database/message-alt-backfill';
 import { collectFilterErrors } from '../webhook/filters/filter-validation';
 import type {
   MigrationTables,
@@ -188,18 +188,12 @@ export const TABLE_IMPORTERS: AnyTableImporter[] = [
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`,
     id: (msg: MessageRow) => msg.id,
     map: (msg: MessageRow) => {
-      // Archives produced by older versions omit chatIdAlt/authorAlt; derive them from metadata
-      // with the same JSON.parse semantics as the migration backfill so phone-filtered history
-      // survives restore across versions.
-      const derived = extractMessageAltFromMetadata(msg.metadata);
-      const chatIdAlt =
-        typeof msg.chatIdAlt === 'string' && msg.chatIdAlt.length > 0 && !msg.chatIdAlt.includes('\0')
-          ? msg.chatIdAlt
-          : derived.chatIdAlt;
-      const authorAlt =
-        typeof msg.authorAlt === 'string' && msg.authorAlt.length > 0 && !msg.authorAlt.includes('\0')
-          ? msg.authorAlt
-          : derived.authorAlt;
+      // Archives produced by older versions omit chatIdAlt/authorAlt; parse metadata only on that
+      // legacy fallback (both columns absent) and share the extractor's validation on both paths.
+      const isLegacyArchive = msg.chatIdAlt === undefined && msg.authorAlt === undefined;
+      const derived = isLegacyArchive ? extractMessageAltFromMetadata(msg.metadata) : null;
+      const chatIdAlt = derived ? derived.chatIdAlt : normalizeAltString(msg.chatIdAlt);
+      const authorAlt = derived ? derived.authorAlt : normalizeAltString(msg.authorAlt);
       return [
         msg.id,
         msg.sessionId,
