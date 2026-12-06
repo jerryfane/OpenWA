@@ -493,11 +493,12 @@ export class BaileysLifecycle {
     sock.ev.on('group.join-request', event => this.host.handleGroupJoinRequest(event));
     // Baileys rc14 buffers initial `messaging-history.set` via makeEventBuffer
     // (lib/Socket/chats.js:1082, lib/Utils/event-buffer.js:221-287,544-556) and drops
-    // `lidPnMappings` when consolidating buffered history sets. Carry those pairs past the buffer
-    // by intercepting `sock.ev.emit` while buffering and draining them when the consolidated
-    // `messaging-history.set` fires, rather than querying `signalRepository.lidMapping` (whose
-    // `getLIDsForPNs` triggers live USync network requests for unmapped PNs and loses batch
-    // ambiguity detection).
+    // `lidPnMappings` when consolidating buffered history sets. Catch the pairs as each set is
+    // emitted into the buffer: they are stored right then, in the order WhatsApp sent them, so a
+    // `lid-mapping.update` that arrives later (it is never buffered) still wins; and they are kept
+    // to resolve the backfill's alternate IDs when the consolidated set fires. Writing them at the
+    // flush instead would undo any newer mapping learned while history was buffered. Baileys'
+    // own LID store is not asked: `getLIDsForPNs` sends live USync queries for unknown numbers.
     const bufferedLidPnMappings: { lid?: string; pn?: string }[] = [];
     if (typeof sock.ev.emit === 'function' && typeof sock.ev.isBuffering === 'function') {
       const originalEmit = sock.ev.emit.bind(sock.ev);
@@ -505,6 +506,7 @@ export class BaileysLifecycle {
         if (event === 'messaging-history.set' && sock.ev.isBuffering()) {
           const mappings = (evData as { lidPnMappings?: { lid?: string; pn?: string }[] } | undefined)?.lidPnMappings;
           if (mappings?.length) {
+            this.host.addLidMappings(mappings);
             bufferedLidPnMappings.push(...mappings);
           }
         }
@@ -528,10 +530,10 @@ export class BaileysLifecycle {
         })),
       );
       this.host.upsertChats(history.chats);
-      const lidPnMappings = bufferedLidPnMappings.length
-        ? [...bufferedLidPnMappings.splice(0), ...(history.lidPnMappings ?? [])]
-        : (history.lidPnMappings ?? []);
-      this.host.addLidMappings(lidPnMappings);
+      // Only the pairs that came with this set are stored here; buffered ones were stored when
+      // they were emitted and serve only as the backfill's lookup.
+      this.host.addLidMappings(history.lidPnMappings ?? []);
+      const lidPnMappings = [...bufferedLidPnMappings.splice(0), ...(history.lidPnMappings ?? [])];
       void this.host.captureHistoryMessages(history.messages ?? [], lidPnMappings);
       this.host.logger.debug('History sync received', {
         action: 'baileys_history_set',
