@@ -807,6 +807,33 @@ describe('LidMappingStoreService.fillIfAbsent (real SQLite table)', () => {
     expect(await rows()).toEqual([{ lid: '111', phone: '628111' }]);
   });
 
+  it('serves a fill over a negative the mirror already held', async () => {
+    await ds.query(`INSERT INTO "lid_mappings" ("lid", "phone") VALUES ('111', NULL)`);
+    const store = await coldStore();
+    expect(store.getCached('111')).toBeNull();
+    expect(await store.fillIfAbsent('111', '628111')).toBe(true);
+    expect(store.getCached('111')).toBe('628111');
+    expect(store.lidsForPhone('628111')).toEqual(['111']);
+  });
+
+  it('runs fills one at a time, so a fill sees the previous one commit', async () => {
+    const store = await coldStore();
+    const query = jest.spyOn(ds.getRepository(LidMapping), 'query');
+    let release!: () => void;
+    const gate = new Promise<void>(r => (release = r));
+    query.mockImplementationOnce(async (sql: string, params?: Parameters<DataSource['query']>[1]) => {
+      await gate;
+      return ds.query(sql, params);
+    });
+    const first = store.fillIfAbsent('111', '628111');
+    const second = store.fillIfAbsent('222', '628111');
+    await new Promise(r => setImmediate(r));
+    expect(query).toHaveBeenCalledTimes(1);
+    release();
+    expect([await first, await second]).toEqual([true, false]);
+    expect(await rows()).toEqual([{ lid: '111', phone: '628111' }]);
+  });
+
   it('stores nothing, and does not throw, when the table cannot be written', async () => {
     const store = await coldStore();
     await ds.query(`DROP TABLE "lid_mappings"`);

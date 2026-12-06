@@ -389,8 +389,10 @@ export class BaileysSessionStore {
    * id are one id); a pair is learned only when it is the batch's only pair for its lid and for its
    * phone, neither is mapped in this session, and the table accepts it as a fill
    * ({@link LidMappingStore.fillIfAbsent}: the database refuses when either side already has a row).
-   * The session is checked again after the write, so a live mapping learned meanwhile still wins.
-   * Without a table that can fill, or on any error, nothing is learned.
+   * A learned pair lives only in the table and its mirror, never in this session's `lidToPn`: a
+   * session key written here could shadow a live correction stored under another spelling, while the
+   * mirror is keyed by digits and every live mapping overwrites it. Without a table that can fill,
+   * or on any error, nothing is learned.
    */
   async addHistoryLidMappings(mappings: { lid?: string; pn?: string }[]): Promise<void> {
     const phonesOf = new Map<string, Set<string>>();
@@ -407,12 +409,10 @@ export class BaileysSessionStore {
       const [phone] = phones;
       if (phones.size !== 1 || lidsOf.get(phone)?.size !== 1 || this.sessionMapsEither(lid, phone)) continue;
       try {
-        if (!(await this.lidStore?.fillIfAbsent?.(lid, phone, this.sessionId))) continue;
+        await this.lidStore?.fillIfAbsent?.(lid, phone, this.sessionId);
       } catch {
-        continue;
+        // Nothing stored; the pair only ever filled a gap.
       }
-      if (this.sessionMapsEither(lid, phone)) continue;
-      this.lidToPn.set(`${lid}@lid`, `${phone}@s.whatsapp.net`);
     }
   }
 

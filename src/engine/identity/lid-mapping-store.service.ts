@@ -111,6 +111,8 @@ export class LidMappingStoreService implements LidMappingStore, OnModuleInit {
    * write committed, so whatever it answers predates the mapping this process now holds.
    */
   private readonly racedLookups = new Set<string>();
+  /** The last fill in line; {@link fillIfAbsent} chains onto it. Never rejects. */
+  private fillQueue: Promise<unknown> = Promise.resolve();
   // 0 = unbounded (legacy behaviour). Every other long-lived map in the engine surface is bounded, so
   // the default is finite; the env override exists for operators who explicitly want the old behaviour.
   private readonly maxCachedLids: number;
@@ -301,11 +303,23 @@ export class LidMappingStoreService implements LidMappingStore, OnModuleInit {
    * Fill-only write for pairs nobody vouches for as current (old history). One conditional upsert:
    * no row may already hold this phone, and an existing row for the lid is filled only when it is a
    * negative (`phone` NULL). The table, not the mirror, decides, so a mapping evicted from the LRU or
-   * written by another session still blocks the fill. A mapping this process holds or is still
-   * writing blocks it before the query and again before indexing, so a live `remember()` that
-   * overlaps wins. Any error stores nothing.
+   * written by another session still blocks the fill. The statement's own RETURNING says whether it
+   * wrote, so no second read can disagree with it. A mapping this process holds or is still writing
+   * blocks it before the query and again before indexing, so a live `remember()` that overlaps wins.
+   * Any error stores nothing.
+   *
+   * Fills run one at a time ({@link fillQueue}). The phone check is not a constraint (one phone can
+   * legitimately have several lids from live updates), so on Postgres two concurrent statements
+   * could each miss the other's uncommitted row; in sequence, each one sees the last one's commit.
+   * Fills from separate gateway processes sharing one Postgres database are not serialized.
    */
-  async fillIfAbsent(lid: string, phone: string, sessionId?: string): Promise<boolean> {
+  fillIfAbsent(lid: string, phone: string, sessionId?: string): Promise<boolean> {
+    const fill = this.fillQueue.then(() => this.fillNow(lid, phone, sessionId));
+    this.fillQueue = fill;
+    return fill;
+  }
+
+  private async fillNow(lid: string, phone: string, sessionId?: string): Promise<boolean> {
     if (!lid || !phone || this.holdsEither(lid, phone)) return false;
     this.unsettledWrites.set(lid, (this.unsettledWrites.get(lid) ?? 0) + 1);
     if (this.pendingLookups.has(lid)) this.racedLookups.add(lid);
@@ -322,11 +336,12 @@ export class LidMappingStoreService implements LidMappingStore, OnModuleInit {
           `WHERE NOT EXISTS (SELECT 1 FROM ${table} WHERE ${q('phone')} = CAST(:phone AS varchar)) ` +
           `ON CONFLICT (${q('lid')}) DO UPDATE SET ${q('phone')} = excluded.${q('phone')}, ` +
           `${q('sessionId')} = excluded.${q('sessionId')}, ${q('updatedAt')} = excluded.${q('updatedAt')} ` +
-          `WHERE ${table}.${q('phone')} IS NULL`,
+          `WHERE ${table}.${q('phone')} IS NULL ` +
+          `RETURNING ${q('lid')}`,
         { lid, phone, sessionId: sessionId ?? null },
       );
-      await this.repo.query(sql, params);
-      stored = (await this.repo.findOne({ where: { lid } }))?.phone === phone;
+      const written: unknown = await this.repo.query(sql, params);
+      stored = Array.isArray(written) && written.length > 0;
     } catch (err) {
       this.logger.warn(`Could not fill a lid->phone mapping: ${err instanceof Error ? err.message : String(err)}`);
     } finally {

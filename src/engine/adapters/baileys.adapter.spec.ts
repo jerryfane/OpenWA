@@ -2878,6 +2878,49 @@ describe('BaileysAdapter inbound fan-out', () => {
     }
   });
 
+  it('lets a hosted live correction replace a pair learned from history', async () => {
+    const realEv = realEventBuffer();
+    const baileys = jest.requireMock<{ default: jest.Mock }>('@whiskeysockets/baileys');
+    baileys.default.mockReturnValueOnce({ ...fakeSock, ev: realEv });
+
+    const onMessage = jest.fn<void, [IncomingMessage]>();
+    const { adapter, table, learned } = await newAdapterWithTable();
+    try {
+      await adapter.initialize({ onHistoryMessages: jest.fn(), onMessage });
+      realEv.buffer();
+      realEv.emit('messaging-history.set', {
+        chats: [],
+        contacts: [],
+        messages: [],
+        lidPnMappings: [{ lid: '999888777666@hosted.lid', pn: '628111000111@hosted' }],
+        isLatest: true,
+      });
+      realEv.flush();
+      await new Promise(r => setImmediate(r));
+      await learned();
+      expect(await tableRows(table)).toEqual([{ lid: '999888777666', phone: '628111000111' }]);
+
+      realEv.emit('lid-mapping.update', { lid: '999888777666@hosted.lid', pn: '628222000222@hosted' });
+      realEv.emit('messages.upsert', {
+        type: 'notify',
+        messages: [
+          {
+            key: { remoteJid: '999888777666@hosted.lid', fromMe: false, id: 'LIVE-HOSTED' },
+            message: { conversation: 'live' },
+            messageTimestamp: Math.floor(Date.now() / 1000),
+          },
+        ],
+      });
+      await new Promise(r => setImmediate(r));
+
+      expect(onMessage.mock.calls[0][0].chatId).toBe('628222000222@c.us');
+      expect(await tableRows(table)).toEqual([{ lid: '999888777666', phone: '628222000222' }]);
+    } finally {
+      realEv.destroy();
+      await table.destroy();
+    }
+  });
+
   it('still processes an append upsert timestamped after this connection opened (reconnect edge case, #703)', async () => {
     // Baileys can tag a genuinely new message 'append' when it arrives in the same window as a
     // reconnect's state-sync handshake; only the message's own timestamp vs. connectedAt should

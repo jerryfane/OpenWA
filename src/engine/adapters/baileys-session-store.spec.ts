@@ -1318,12 +1318,12 @@ describe('BaileysSessionStore', () => {
   describe('addHistoryLidMappings (pairs from buffered history fill gaps only)', () => {
     const LID_A = '111222333@lid';
     const PN_A = '628111222@s.whatsapp.net';
-    /** A table that, like the real one, refuses a fill when either side already has a row. */
+    /** A table that, like the real one, refuses a fill when either side has a row, and mirrors its rows. */
     const tableWith = (rows: Record<string, string> = {}) => ({
       rows,
-      getCached: jest.fn(() => undefined),
-      resolveLid: jest.fn(() => null),
-      lidsForPhone: jest.fn(() => [] as string[]),
+      getCached: jest.fn((lid: string) => rows[lid]),
+      resolveLid: jest.fn((jid: string) => rows[userPart(jid)] ?? null),
+      lidsForPhone: jest.fn((phone: string) => Object.keys(rows).filter(lid => rows[lid] === phone)),
       remember: jest.fn(() => Promise.resolve()),
       fillIfAbsent: jest.fn((lid: string, phone: string) => {
         if (lid in rows || Object.values(rows).includes(phone)) return Promise.resolve(false);
@@ -1345,7 +1345,7 @@ describe('BaileysSessionStore', () => {
       const s = new BaileysSessionStore(table, 'sess-1');
       await s.addHistoryLidMappings([{ lid: LID_A, pn: PN_A }]);
       expect(table.rows).toEqual({ '111222333': '628999999' });
-      expect(s.toNeutralJid(LID_A)).toBe(LID_A);
+      expect(s.toNeutralJid(LID_A)).toBe('628999999@c.us');
     });
 
     it.each([
@@ -1371,17 +1371,6 @@ describe('BaileysSessionStore', () => {
         { lid, pn },
       ]);
       expect(table.fillIfAbsent).not.toHaveBeenCalled();
-    });
-
-    it('learns nothing when the table cannot fill', async () => {
-      const table = { ...tableWith(), fillIfAbsent: jest.fn(() => Promise.reject(new Error('db down'))) };
-      const s = new BaileysSessionStore(table, 'sess-1');
-      await s.addHistoryLidMappings([{ lid: LID_A, pn: PN_A }]);
-      expect(s.toNeutralJid(LID_A)).toBe(LID_A);
-      const noFill = { ...tableWith(), fillIfAbsent: undefined };
-      const t = new BaileysSessionStore(noFill, 'sess-1');
-      await t.addHistoryLidMappings([{ lid: LID_A, pn: PN_A }]);
-      expect(t.toNeutralJid(LID_A)).toBe(LID_A);
     });
 
     it('keeps a live mapping learned while the table was filling', async () => {
