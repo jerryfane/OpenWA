@@ -3,8 +3,12 @@ import { getRepositoryToken } from '@nestjs/typeorm';
 import { ConfigService } from '@nestjs/config';
 import { MessageProjector, PERSIST_RETRY_DELAY_MS } from './message-projector.service';
 import { EngineRegistry } from '../../engine/engine-registry.service';
-import { Not, type Repository } from 'typeorm';
+import { DataSource, Not, type Repository } from 'typeorm';
 import { Message, MessageDirection, MessageStatus } from '../message/entities/message.entity';
+import { MessageService } from '../message/message.service';
+import type { LidMappingStoreService } from '../../engine/identity/lid-mapping-store.service';
+import type { SendPacingService } from '../message/send-pacing.service';
+import type { MessageSendService } from '../message/message-send.service';
 import { Session } from './entities/session.entity';
 import { EventsGateway } from '../events/events.gateway';
 import { WebhookService } from '../webhook/webhook.service';
@@ -44,7 +48,13 @@ const historyMessage = (over: Partial<IncomingMessage> = {}): IncomingMessage =>
   }) as IncomingMessage;
 
 describe('MessageProjector', () => {
-  let messageRepository: { find: jest.Mock; findOne: jest.Mock; create: jest.Mock; update: jest.Mock };
+  let messageRepository: {
+    find: jest.Mock;
+    findOne: jest.Mock;
+    create: jest.Mock;
+    update: jest.Mock;
+    query: jest.Mock;
+  };
   let eventsGateway: {
     emitMessage: jest.Mock;
     emitMessageSent: jest.Mock;
@@ -62,6 +72,7 @@ describe('MessageProjector', () => {
       findOne: jest.fn().mockResolvedValue(null),
       create: jest.fn((x: unknown) => x),
       update: jest.fn().mockResolvedValue({ affected: 1 }),
+      query: jest.fn().mockResolvedValue([]),
     };
     eventsGateway = {
       emitMessage: jest.fn(),
@@ -297,6 +308,456 @@ describe('MessageProjector', () => {
       } finally {
         if (prev === undefined) delete process.env.MESSAGE_RETENTION_DAYS;
         else process.env.MESSAGE_RETENTION_DAYS = prev;
+      }
+    });
+
+    it('persists chatIdAlt and authorAlt columns alongside metadata (omitting authorAlt on fromMe echoes)', async () => {
+      const inserted: Array<Partial<Message>> = [];
+      const qb = {
+        insert: jest.fn(),
+        values: jest.fn(),
+        orIgnore: jest.fn(),
+        execute: jest.fn().mockResolvedValue(undefined),
+      };
+      qb.insert.mockReturnValue(qb);
+      qb.values.mockImplementation((rows: Array<Partial<Message>>) => {
+        inserted.push(...rows);
+        return qb;
+      });
+      qb.orIgnore.mockReturnValue(qb);
+      (messageRepository as unknown as { createQueryBuilder: jest.Mock }).createQueryBuilder = jest
+        .fn()
+        .mockReturnValue(qb);
+
+      await projector.persistHistoryMessages('s1', engine, [
+        historyMessage({
+          id: 'DM1',
+          chatId: '999888777666@lid',
+          chatIdAlt: '628111000111@c.us',
+          from: '999888777666@lid',
+          fromMe: false,
+        }),
+        historyMessage({
+          id: 'GRP1',
+          chatId: '120363@g.us',
+          from: '120363@g.us',
+          author: '555444333222@lid',
+          authorAlt: '628222000222@c.us',
+          fromMe: false,
+        }),
+        historyMessage({
+          id: 'OUT1',
+          chatId: '999888777666@lid',
+          chatIdAlt: '628111000111@c.us',
+          author: 'me@lid',
+          authorAlt: '628000@c.us',
+          fromMe: true,
+        }),
+      ]);
+
+      expect(inserted).toHaveLength(3);
+      expect(inserted[0]).toMatchObject({
+        waMessageId: 'DM1',
+        chatIdAlt: '628111000111@c.us',
+        metadata: { chatIdAlt: '628111000111@c.us' },
+      });
+      expect(inserted[0].authorAlt).toBeUndefined();
+      expect(inserted[1]).toMatchObject({
+        waMessageId: 'GRP1',
+        authorAlt: '628222000222@c.us',
+        metadata: { authorAlt: '628222000222@c.us' },
+      });
+      expect(inserted[1].chatIdAlt).toBeUndefined();
+      expect(inserted[2]).toMatchObject({
+        waMessageId: 'OUT1',
+        chatIdAlt: '628111000111@c.us',
+      });
+      expect(inserted[2].author).toBeUndefined();
+      expect(inserted[2].authorAlt).toBeUndefined();
+    });
+
+    it('enriches NULL chatIdAlt/authorAlt on already-stored rows during history replay without overwriting non-null values or content', async () => {
+      const ds = new DataSource({
+        type: 'better-sqlite3',
+        database: ':memory:',
+        entities: [Message],
+        synchronize: true,
+      });
+      await ds.initialize();
+      try {
+        const repo = ds.getRepository(Message);
+        const liveProjector = new MessageProjector(
+          repo,
+          {} as Repository<Session>,
+          engines,
+          eventsGateway as unknown as EventsGateway,
+          webhookService as unknown as WebhookService,
+          { execute: jest.fn().mockResolvedValue(undefined) } as unknown as HookManager,
+          {} as unknown as StatusStoreService,
+          { resolveSenderPhone: jest.fn().mockResolvedValue(null) } as unknown as SessionLidResolver,
+        );
+
+        // Pre-seed rows that live delivery stored before history sync arrived:
+        // 1) LID DM with NULL chatIdAlt
+        // 2) Group post with NULL authorAlt
+        // 3) Row that already has a non-null chatIdAlt (must not be overwritten)
+        // 4) Outgoing echo with NULL authorAlt (must remain NULL on fromMe)
+        await repo.save([
+          repo.create({
+            sessionId: 's1',
+            waMessageId: 'LIVE-DM',
+            chatId: '999888777666@lid',
+            from: '999888777666@lid',
+            to: 'me@c.us',
+            body: 'original live dm body',
+            direction: MessageDirection.INCOMING,
+          }),
+          repo.create({
+            sessionId: 's1',
+            waMessageId: 'LIVE-GRP',
+            chatId: '120363@g.us',
+            from: '120363@g.us',
+            to: 'me@c.us',
+            author: '555444333222@lid',
+            body: 'original live grp body',
+            direction: MessageDirection.INCOMING,
+          }),
+          repo.create({
+            sessionId: 's1',
+            waMessageId: 'LIVE-KEEP',
+            chatId: '111222333444@lid',
+            chatIdAlt: '628000keep@c.us',
+            from: '111222333444@lid',
+            to: 'me@c.us',
+            body: 'original keep body',
+            direction: MessageDirection.INCOMING,
+          }),
+          repo.create({
+            sessionId: 's1',
+            waMessageId: 'LIVE-OUT',
+            chatId: '120363@g.us',
+            from: 'me@c.us',
+            to: '120363@g.us',
+            body: 'original out body',
+            direction: MessageDirection.OUTGOING,
+          }),
+        ]);
+
+        await liveProjector.persistHistoryMessages('s1', engine, [
+          historyMessage({
+            id: 'LIVE-DM',
+            chatId: '999888777666@lid',
+            chatIdAlt: '628111000111@c.us',
+            from: '999888777666@lid',
+            body: 'replayed dm body',
+            fromMe: false,
+          }),
+          historyMessage({
+            id: 'LIVE-GRP',
+            chatId: '120363@g.us',
+            from: '120363@g.us',
+            author: '555444333222@lid',
+            authorAlt: '628222000222@c.us',
+            body: 'replayed grp body',
+            fromMe: false,
+          }),
+          historyMessage({
+            id: 'LIVE-KEEP',
+            chatId: '111222333444@lid',
+            chatIdAlt: '628999overwrite@c.us',
+            from: '111222333444@lid',
+            body: 'replayed keep body',
+            fromMe: false,
+          }),
+          historyMessage({
+            id: 'LIVE-OUT',
+            chatId: '120363@g.us',
+            from: 'me@c.us',
+            author: 'me@lid',
+            authorAlt: '628000me@c.us',
+            body: 'replayed out body',
+            fromMe: true,
+          }),
+        ]);
+
+        const rows: Array<{ waMessageId: string; chatIdAlt: string | null; authorAlt: string | null; body: string }> =
+          await ds.query(
+            `SELECT "waMessageId", "chatIdAlt", "authorAlt", "body" FROM "messages" ORDER BY "waMessageId" ASC`,
+          );
+        expect(rows).toEqual([
+          {
+            waMessageId: 'LIVE-DM',
+            chatIdAlt: '628111000111@c.us',
+            authorAlt: null,
+            body: 'original live dm body',
+          },
+          {
+            waMessageId: 'LIVE-GRP',
+            chatIdAlt: null,
+            authorAlt: '628222000222@c.us',
+            body: 'original live grp body',
+          },
+          {
+            waMessageId: 'LIVE-KEEP',
+            chatIdAlt: '628000keep@c.us',
+            authorAlt: null,
+            body: 'original keep body',
+          },
+          {
+            waMessageId: 'LIVE-OUT',
+            chatIdAlt: null,
+            authorAlt: null,
+            body: 'original out body',
+          },
+        ]);
+      } finally {
+        await ds.destroy();
+      }
+    });
+
+    it('fills the opposing pair member (never LID/LID) when replay swaps primary and alternate relative to the stored row', async () => {
+      const ds = new DataSource({
+        type: 'better-sqlite3',
+        database: ':memory:',
+        entities: [Message],
+        synchronize: true,
+      });
+      await ds.initialize();
+      try {
+        const repo = ds.getRepository(Message);
+        const liveProjector = new MessageProjector(
+          repo,
+          {} as Repository<Session>,
+          engines,
+          eventsGateway as unknown as EventsGateway,
+          webhookService as unknown as WebhookService,
+          { execute: jest.fn().mockResolvedValue(undefined) } as unknown as HookManager,
+          {} as unknown as StatusStoreService,
+          { resolveSenderPhone: jest.fn().mockResolvedValue(null) } as unknown as SessionLidResolver,
+        );
+        const messageService = new MessageService(
+          repo,
+          {} as EngineRegistry,
+          {} as MessageProjector,
+          {} as HookManager,
+          {
+            findLidsForPhone: () => Promise.resolve([]),
+            findPhoneForLid: () => Promise.resolve(null),
+          } as unknown as LidMappingStoreService,
+          {} as SendPacingService,
+          {} as MessageSendService,
+        );
+
+        // Live stored both rows under LID with NULL alternates.
+        await repo.save([
+          repo.create({
+            sessionId: 's1',
+            waMessageId: 'SWAP-DM',
+            chatId: '999888777666@lid',
+            from: '999888777666@lid',
+            to: 'me@c.us',
+            body: 'live dm',
+            direction: MessageDirection.INCOMING,
+          }),
+          repo.create({
+            sessionId: 's1',
+            waMessageId: 'SWAP-GRP',
+            chatId: '120363@g.us',
+            from: '120363@g.us',
+            to: 'me@c.us',
+            author: '555444333222@lid',
+            body: 'live grp',
+            direction: MessageDirection.INCOMING,
+          }),
+        ]);
+
+        // Replay emits phone as primary and LID as alternate (normalizer differed between live and replay).
+        await liveProjector.persistHistoryMessages('s1', engine, [
+          historyMessage({
+            id: 'SWAP-DM',
+            chatId: '628111000111@c.us',
+            chatIdAlt: '999888777666@lid',
+            from: '628111000111@c.us',
+            body: 'replayed dm',
+            fromMe: false,
+          }),
+          historyMessage({
+            id: 'SWAP-GRP',
+            chatId: '120363@g.us',
+            from: '120363@g.us',
+            author: '628222000222@c.us',
+            authorAlt: '555444333222@lid',
+            body: 'replayed grp',
+            fromMe: false,
+          }),
+        ]);
+
+        const stored: Array<{ waMessageId: string; chatIdAlt: string | null; authorAlt: string | null }> =
+          await ds.query(`SELECT "waMessageId", "chatIdAlt", "authorAlt" FROM "messages" ORDER BY "waMessageId" ASC`);
+        expect(stored).toEqual([
+          { waMessageId: 'SWAP-DM', chatIdAlt: '628111000111@c.us', authorAlt: null },
+          { waMessageId: 'SWAP-GRP', chatIdAlt: null, authorAlt: '628222000222@c.us' },
+        ]);
+
+        const byPhoneChat = await messageService.getMessages('s1', {
+          chatId: '628111000111@c.us',
+          allowAltMatch: true,
+        });
+        expect(byPhoneChat.messages.map(m => m.waMessageId)).toEqual(['SWAP-DM']);
+
+        const byPhoneSender = await messageService.getMessages('s1', {
+          chatId: '120363@g.us',
+          from: '628222000222@c.us',
+          allowAltMatch: false,
+        });
+        expect(byPhoneSender.messages.map(m => m.waMessageId)).toEqual(['SWAP-GRP']);
+      } finally {
+        await ds.destroy();
+      }
+    });
+
+    it('updates only rows whose stored primary matches their own replay pair', async () => {
+      const ds = new DataSource({
+        type: 'better-sqlite3',
+        database: ':memory:',
+        entities: [Message],
+        synchronize: true,
+      });
+      await ds.initialize();
+      try {
+        const repo = ds.getRepository(Message);
+        const liveProjector = new MessageProjector(
+          repo,
+          {} as Repository<Session>,
+          engines,
+          eventsGateway as unknown as EventsGateway,
+          webhookService as unknown as WebhookService,
+          { execute: jest.fn().mockResolvedValue(undefined) } as unknown as HookManager,
+          {} as unknown as StatusStoreService,
+          { resolveSenderPhone: jest.fn().mockResolvedValue(null) } as unknown as SessionLidResolver,
+        );
+        const live = (waMessageId: string, chatId: string) =>
+          repo.create({
+            sessionId: 's1',
+            waMessageId,
+            chatId,
+            from: chatId,
+            to: 'me@c.us',
+            body: 'live',
+            direction: MessageDirection.INCOMING,
+          });
+        // OWN-A matches its own pair. OTHER-B's stored primary matches only OWN-A's pair.
+        await repo.save([live('OWN-A', '999888777666@lid'), live('OTHER-B', '628111000111@c.us')]);
+        await ds.query(`CREATE TABLE "alt_updates" ("waMessageId" varchar)`);
+        await ds.query(
+          `CREATE TRIGGER "count_alt_updates" AFTER UPDATE ON "messages" BEGIN INSERT INTO "alt_updates" VALUES (NEW."waMessageId"); END`,
+        );
+
+        await liveProjector.persistHistoryMessages('s1', engine, [
+          historyMessage({
+            id: 'OWN-A',
+            chatId: '628111000111@c.us',
+            chatIdAlt: '999888777666@lid',
+            from: '628111000111@c.us',
+            body: 'replay a',
+            fromMe: false,
+          }),
+          historyMessage({
+            id: 'OTHER-B',
+            chatId: '628555000555@c.us',
+            chatIdAlt: '777666555444@lid',
+            from: '628555000555@c.us',
+            body: 'replay b',
+            fromMe: false,
+          }),
+        ]);
+
+        const updated: Array<{ waMessageId: string }> = await ds.query(`SELECT "waMessageId" FROM "alt_updates"`);
+        expect(updated.map(r => r.waMessageId)).toEqual(['OWN-A']);
+        const stored: Array<{ waMessageId: string; chatIdAlt: string | null }> = await ds.query(
+          `SELECT "waMessageId", "chatIdAlt" FROM "messages" ORDER BY "waMessageId" ASC`,
+        );
+        expect(stored).toEqual([
+          { waMessageId: 'OTHER-B', chatIdAlt: null },
+          { waMessageId: 'OWN-A', chatIdAlt: '628111000111@c.us' },
+        ]);
+      } finally {
+        await ds.destroy();
+      }
+    });
+
+    it('fills NULL alternates even when live delivery wins the insert race between dedup SELECT and orIgnore()', async () => {
+      const ds = new DataSource({
+        type: 'better-sqlite3',
+        database: ':memory:',
+        entities: [Message],
+        synchronize: true,
+      });
+      await ds.initialize();
+      try {
+        const repo = ds.getRepository(Message);
+        const liveProjector = new MessageProjector(
+          repo,
+          {} as Repository<Session>,
+          engines,
+          eventsGateway as unknown as EventsGateway,
+          webhookService as unknown as WebhookService,
+          { execute: jest.fn().mockResolvedValue(undefined) } as unknown as HookManager,
+          {} as unknown as StatusStoreService,
+          { resolveSenderPhone: jest.fn().mockResolvedValue(null) } as unknown as SessionLidResolver,
+        );
+        const messageService = new MessageService(
+          repo,
+          {} as EngineRegistry,
+          {} as MessageProjector,
+          {} as HookManager,
+          {
+            findLidsForPhone: () => Promise.resolve([]),
+            findPhoneForLid: () => Promise.resolve(null),
+          } as unknown as LidMappingStoreService,
+          {} as SendPacingService,
+          {} as MessageSendService,
+        );
+
+        // Intercept the dedup SELECT: return [] as if the row didn't exist yet, then immediately
+        // commit a live LID row before persistHistoryMessages reaches its `orIgnore()` insert.
+        const origFind = repo.find.bind(repo);
+        jest.spyOn(repo, 'find').mockImplementationOnce(async options => {
+          const res = await origFind(options);
+          await repo.save(
+            repo.create({
+              sessionId: 's1',
+              waMessageId: 'RACE-DM',
+              chatId: '999888777666@lid',
+              from: '999888777666@lid',
+              to: 'me@c.us',
+              body: 'live winner body',
+              direction: MessageDirection.INCOMING,
+            }),
+          );
+          return res;
+        });
+
+        await liveProjector.persistHistoryMessages('s1', engine, [
+          historyMessage({
+            id: 'RACE-DM',
+            chatId: '999888777666@lid',
+            chatIdAlt: '628111000111@c.us',
+            from: '999888777666@lid',
+            body: 'history loser body',
+            fromMe: false,
+          }),
+        ]);
+
+        const byPhone = await messageService.getMessages('s1', {
+          chatId: '628111000111@c.us',
+          allowAltMatch: true,
+        });
+        expect(byPhone.messages.map(m => ({ id: m.waMessageId, body: m.body }))).toEqual([
+          { id: 'RACE-DM', body: 'live winner body' },
+        ]);
+      } finally {
+        await ds.destroy();
       }
     });
   });

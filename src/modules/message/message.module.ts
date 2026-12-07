@@ -3,6 +3,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { MessageService } from './message.service';
 import { MessageSendService } from './message-send.service';
 import { BulkMessageService } from './bulk-message.service';
+import { MessageAltBackfillService } from './message-alt-backfill.service';
 import { MessageTypeBackfillService } from './message-type-backfill.service';
 import { PendingMessageReaperService } from './pending-message-reaper.service';
 import { MessageRetentionService } from './message-retention.service';
@@ -28,6 +29,7 @@ import { PLUGIN_MESSAGE_PORT } from '../../core/plugins/plugin-host-ports';
     MessageService,
     MessageSendService,
     BulkMessageService,
+    MessageAltBackfillService,
     MessageTypeBackfillService,
     PendingMessageReaperService,
     MessageRetentionService,

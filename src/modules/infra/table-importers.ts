@@ -1,5 +1,6 @@
 import { NulFreeTransformer } from '../../common/transformers/nul-free.transformer';
 import { isSafeSessionName } from '../../common/utils/path-safety';
+import { extractMessageAltFromMetadata, normalizeAltString } from '../../database/message-alt-backfill';
 import { collectFilterErrors } from '../webhook/filters/filter-validation';
 import type {
   MigrationTables,
@@ -183,33 +184,43 @@ export const TABLE_IMPORTERS: AnyTableImporter[] = [
   defineTableImporter({
     key: 'messages',
     label: 'message',
-    sql: `INSERT INTO messages (id, "sessionId", "waMessageId", "chatId", "chatName", author, "from", "to", body, type, direction, "timestamp", metadata, status, "createdAt", "mediaPath", "mediaMimetype")
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
+    sql: `INSERT INTO messages (id, "sessionId", "waMessageId", "chatId", "chatIdAlt", "chatName", author, "authorAlt", "from", "to", body, type, direction, "timestamp", metadata, status, "createdAt", "mediaPath", "mediaMimetype")
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`,
     id: (msg: MessageRow) => msg.id,
-    map: (msg: MessageRow) => [
-      msg.id,
-      msg.sessionId,
-      msg.waMessageId ?? null,
-      msg.chatId,
-      nulFree(msg.chatName ?? null),
-      // Rows exported before the author column existed simply restore to NULL (legacy
-      // behavior) instead of failing the whole import on an unknown key.
-      msg.author ?? null,
-      msg.from,
-      msg.to,
-      nulFree(msg.body ?? null),
-      msg.type,
-      msg.direction,
-      msg.timestamp ?? null,
-      msg.metadata == null ? null : typeof msg.metadata === 'string' ? msg.metadata : JSON.stringify(msg.metadata),
-      msg.status,
-      msg.createdAt,
-      // Archives predating the chat-media columns restore to NULL, same as author above. Carrying
-      // them matters because the media FILES ride along in the storage export: restoring the rows
-      // without their pointers would turn every archived file into an orphan the sweep then reaps.
-      msg.mediaPath ?? null,
-      nulFree(msg.mediaMimetype ?? null),
-    ],
+    map: (msg: MessageRow) => {
+      // Archives produced by older versions omit chatIdAlt/authorAlt; parse metadata only on that
+      // legacy fallback (both columns absent) and share the extractor's validation on both paths.
+      const isLegacyArchive = msg.chatIdAlt === undefined && msg.authorAlt === undefined;
+      const derived = isLegacyArchive ? extractMessageAltFromMetadata(msg.metadata) : null;
+      const chatIdAlt = derived ? derived.chatIdAlt : normalizeAltString(msg.chatIdAlt);
+      const authorAlt = derived ? derived.authorAlt : normalizeAltString(msg.authorAlt);
+      return [
+        msg.id,
+        msg.sessionId,
+        msg.waMessageId ?? null,
+        msg.chatId,
+        chatIdAlt,
+        nulFree(msg.chatName ?? null),
+        // Rows exported before the author column existed simply restore to NULL (legacy
+        // behavior) instead of failing the whole import on an unknown key.
+        msg.author ?? null,
+        authorAlt,
+        msg.from,
+        msg.to,
+        nulFree(msg.body ?? null),
+        msg.type,
+        msg.direction,
+        msg.timestamp ?? null,
+        msg.metadata == null ? null : typeof msg.metadata === 'string' ? msg.metadata : JSON.stringify(msg.metadata),
+        msg.status,
+        msg.createdAt,
+        // Archives predating the chat-media columns restore to NULL, same as author above. Carrying
+        // them matters because the media FILES ride along in the storage export: restoring the rows
+        // without their pointers would turn every archived file into an orphan the sweep then reaps.
+        msg.mediaPath ?? null,
+        nulFree(msg.mediaMimetype ?? null),
+      ];
+    },
   }),
 
   // Import message batches (optional)

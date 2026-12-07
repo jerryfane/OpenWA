@@ -1,6 +1,6 @@
 import type { Chat, Contact as BaileysContact, WAMessage, WAMessageKey } from '@whiskeysockets/baileys';
 import { ChatSummary, Contact } from '../interfaces/whatsapp-engine.interface';
-import { chatKind, isIndividualWid, parseWaId, toNeutralJid as canonicalizeWaId, userPart } from '../identity/wa-id';
+import { chatKind, parseWaId, toNeutralJid as canonicalizeWaId, userPart } from '../identity/wa-id';
 import type { LidMappingStore } from '../identity/lid-mapping-store.service';
 import { mergeTwinStates, type ChatStateStore, type ChatStateValue } from './baileys-chat-state-store.service';
 import { resolveNonNegativeIntEnv } from '../../config/configuration';
@@ -380,48 +380,6 @@ export class BaileysSessionStore {
         this.persistLidMapping(m.lid, m.pn);
       }
     }
-  }
-
-  /**
-   * Learn lid<->phone pairs that came from old history (buffered history sync). A pair can only fill
-   * a gap, never replace anything. Both sides are validated and reduced to their digits first (the
-   * table's identity rule, so `@hosted.lid`/`@lid` and `@hosted`/`@s.whatsapp.net` spellings of one
-   * id are one id); a pair is learned only when it is the batch's only pair for its lid and for its
-   * phone, neither is mapped in this session, and the table accepts it as a fill
-   * ({@link LidMappingStore.fillIfAbsent}: the database refuses when either side already has a row).
-   * A learned pair lives only in the table and its mirror, never in this session's `lidToPn`: a
-   * session key written here could shadow a live correction stored under another spelling, while the
-   * mirror is keyed by digits and every live mapping overwrites it. Without a table that can fill,
-   * or on any error, nothing is learned.
-   */
-  async addHistoryLidMappings(mappings: { lid?: string; pn?: string }[]): Promise<void> {
-    const phonesOf = new Map<string, Set<string>>();
-    const lidsOf = new Map<string, Set<string>>();
-    for (const { lid, pn } of mappings) {
-      if (!lid || !pn || !isIndividualWid(lid) || !isIndividualWid(pn)) continue;
-      const l = parseWaId(lid.trim());
-      const p = parseWaId(pn.trim());
-      if (l.kind !== 'lid' || p.kind !== 'user') continue;
-      phonesOf.set(l.userPart, (phonesOf.get(l.userPart) ?? new Set()).add(p.userPart));
-      lidsOf.set(p.userPart, (lidsOf.get(p.userPart) ?? new Set()).add(l.userPart));
-    }
-    for (const [lid, phones] of phonesOf) {
-      const [phone] = phones;
-      if (phones.size !== 1 || lidsOf.get(phone)?.size !== 1 || this.sessionMapsEither(lid, phone)) continue;
-      try {
-        await this.lidStore?.fillIfAbsent?.(lid, phone, this.sessionId);
-      } catch {
-        // Nothing stored; the pair only ever filled a gap.
-      }
-    }
-  }
-
-  /** Whether this session maps this lid, or maps any lid to this phone, in any spelling (digits). */
-  private sessionMapsEither(lid: string, phone: string): boolean {
-    for (const [l, p] of this.lidToPn.entries()) {
-      if (userPart(l) === lid || userPart(p) === phone) return true;
-    }
-    return false;
   }
 
   /**

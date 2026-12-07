@@ -101,6 +101,8 @@ export function messageTools(message: MessageService): AnyToolDescriptor[] {
           from: input.from,
           limit: input.limit,
           offset: input.offset,
+          // Safe to opt in: invokeTool rejects chat-scoped API keys before any tool handler runs.
+          allowAltMatch: true,
         }),
     }),
     defineTool({

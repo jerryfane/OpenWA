@@ -42,9 +42,13 @@ export interface MessageRow {
   sessionId: string;
   waMessageId: string | null;
   chatId: string;
+  /** Row-scoped alternate chat JID (nullable; absent in archives predating the column — derived from metadata on restore). */
+  chatIdAlt?: string | null;
   chatName: string | null;
   /** Group participant JID (nullable; added to messages after chatName — keep the import list in sync). */
   author: string | null;
+  /** Row-scoped alternate author JID (nullable; absent in archives predating the column — derived from metadata on restore). */
+  authorAlt?: string | null;
   from: string;
   to: string;
   body: string | null;

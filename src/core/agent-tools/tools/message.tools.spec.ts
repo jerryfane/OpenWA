@@ -37,6 +37,7 @@ describe('messageTools', () => {
       from: undefined,
       limit: 10,
       offset: 5,
+      allowAltMatch: true,
     });
     expect(out).toEqual([{ id: 'm1' }]);
   });

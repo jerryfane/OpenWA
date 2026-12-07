@@ -401,10 +401,12 @@ export class MessageProjector {
       sessionId: id,
       waMessageId: storableWaMessageId(incoming.id),
       chatId: incoming.chatId,
+      chatIdAlt: incoming.chatIdAlt,
       chatName,
       // Group poster (participant JID) — `from` is the group JID, so this is the stable
       // sender identity the chat view keys attribution runs/colors on. Undefined for 1:1.
       author: incoming.author,
+      authorAlt: incoming.authorAlt,
       from: incoming.from,
       to: incoming.to,
       body: incoming.body,
@@ -754,6 +756,7 @@ export class MessageProjector {
         sessionId: id,
         waMessageId: storableWaMessageId(outgoing.id),
         chatId: outgoing.chatId,
+        chatIdAlt: outgoing.chatIdAlt,
         from: outgoing.from,
         to: outgoing.to,
         body: outgoing.body,

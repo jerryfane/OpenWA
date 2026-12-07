@@ -154,6 +154,11 @@ export class MessageController {
       // Opt-out, so anything but an explicit false keeps today's behaviour. Same string pair the
       // opt-in flags on this controller accept, read the other way round.
       inlineMedia: inlineMedia !== 'false' && inlineMedia !== '0',
+      // Opt-in for row-scoped `chatIdAlt` matching: unscoped keys get it; chat-scoped keys leave
+      // it off so chat authorization stays strictly directory-based. `requireChat` above already
+      // ensures restricted keys supply an authorized `chatId`, so `authorAlt` matching inside that
+      // chat remains enabled in MessageService.getMessages without widening chat access.
+      allowAltMatch: !this.chatScope.isRestricted(apiKey),
     });
   }
 
