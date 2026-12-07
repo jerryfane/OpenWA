@@ -43,14 +43,9 @@ async function fillHistoryAltColumn(
 ): Promise<void> {
   if (entries.length === 0) return;
 
+  // Entries are unique per message ID, the resolver returns unique spellings, and the overlap
+  // guard below keeps the two spelling sets disjoint, so every tuple is already distinct.
   const tuples: AltFillTuple[] = [];
-  const seen = new Set<string>();
-  const addTuple = (waMessageId: string, storedPrimary: string, altValue: string): void => {
-    const key = `${waMessageId}\0${storedPrimary}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    tuples.push({ waMessageId, storedPrimary, altValue });
-  };
 
   for (const entry of entries) {
     const primarySpellings = await resolveJidCandidates(entry.primary);
@@ -61,10 +56,10 @@ async function fillHistoryAltColumn(
       continue;
     }
     for (const storedPrimary of primarySpellings) {
-      addTuple(entry.waMessageId, storedPrimary, entry.alt);
+      tuples.push({ waMessageId: entry.waMessageId, storedPrimary, altValue: entry.alt });
     }
     for (const storedPrimary of altSpellings) {
-      addTuple(entry.waMessageId, storedPrimary, entry.primary);
+      tuples.push({ waMessageId: entry.waMessageId, storedPrimary, altValue: entry.primary });
     }
   }
   if (tuples.length === 0) return;

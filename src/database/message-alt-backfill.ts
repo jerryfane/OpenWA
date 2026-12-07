@@ -82,44 +82,25 @@ async function applyAltUpdateChunk(
   await executor.query(`UPDATE "messages" SET ${setClauses.join(', ')} WHERE "id" IN (${idPlaceholders})`, params);
 }
 
-/**
- * Rows up to this many characters are parsed whole with `JSON.parse` (exact application
- * semantics). Bounds memory per page to `batchSize * FULL_PARSE_MAX_CHARS`.
- */
-const FULL_PARSE_MAX_CHARS = 262_144;
-/** Characters read from the end of larger rows. */
-const TAIL_CHARS = 512;
-// A JSON string literal; raw control characters are invalid in JSON.
-const STRING = String.raw`"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"`;
-const ALT_KEY = String.raw`"(chatIdAlt|authorAlt)"`;
-/**
- * The last one or two members of a compact top-level object: `[{,]"chatIdAlt":"…"(,"authorAlt":"…")}`.
- * The final `}` closes the root object, so the members directly before it are top-level.
- */
-const TAIL_MEMBERS = new RegExp(String.raw`[{,]${ALT_KEY}:(${STRING})(?:,${ALT_KEY}:(${STRING}))?\}\s*$`);
+/** One large row's metadata, read on its own so a page never holds more than one of them. */
+async function readLargeMetadata(
+  executor: QueryRunner | DataSource,
+  isPostgres: boolean,
+  id: string,
+): Promise<unknown> {
+  const rows = (await executor.query(`SELECT "metadata" FROM "messages" WHERE "id" = ${isPostgres ? '$1' : '?'}`, [
+    id,
+  ])) as Array<{ metadata: unknown }>;
+  return rows[0]?.metadata ?? null;
+}
 
 /**
- * Reads the top-level alternates from the tail of a large compact metadata document.
- * `buildMessageMetadata` writes `chatIdAlt` / `authorAlt` as the last top-level keys, so this is
- * exact for application-written rows; any other layout yields `null` (the row stays unenriched).
+ * Rows up to this many characters arrive with the page and are parsed there, so a page holds at
+ * most `batchSize * PAGE_PARSE_MAX_CHARS`. Larger rows (inline media) are read and parsed one at a
+ * time, so memory never exceeds one such row: the same row the application already loads and
+ * parses whole whenever it lists messages.
  */
-function extractAltFromTail(tail: string): MessageAltValues {
-  const result: MessageAltValues = { chatIdAlt: null, authorAlt: null };
-  const match = TAIL_MEMBERS.exec(tail);
-  if (!match) return result;
-  for (const [key, literal] of [
-    [match[1], match[2]],
-    [match[3], match[4]],
-  ]) {
-    if (key !== 'chatIdAlt' && key !== 'authorAlt') continue;
-    try {
-      result[key] = normalizeAltString(JSON.parse(literal));
-    } catch {
-      result[key] = null;
-    }
-  }
-  return result;
-}
+const PAGE_PARSE_MAX_CHARS = 262_144;
 
 /**
  * Idempotently backfills `messages.chatIdAlt` and `messages.authorAlt` from `messages.metadata`
@@ -128,13 +109,11 @@ function extractAltFromTail(tail: string): MessageAltValues {
  * Why no `json_extract` / `::json`: the database JSON parsers do not share the application's
  * `JSON.parse` semantics (PostgreSQL rejects `\u0000` and lone-surrogate escapes that
  * `JSON.stringify` legitimately writes; SQLite returns arrays/objects as text). One unrelated field
- * must never abort the upgrade.
+ * must never abort the upgrade. Every row is read with `extractMessageAltFromMetadata`: the same
+ * top-level semantics as restore, whatever the key order (later writers append e.g. `reactions`).
  *
  * Only rows whose alternate is NULL and whose metadata mentions that key qualify, so enriched or
- * keyless rows are not rescanned on later boots. Rows up to `FULL_PARSE_MAX_CHARS` are parsed with
- * `extractMessageAltFromMetadata` (the same top-level semantics as restore). Larger rows, typically
- * inline media, are read only by their last `TAIL_CHARS` characters; see `extractAltFromTail`.
- * Every row costs one bounded read.
+ * keyless rows are not rescanned on later boots.
  *
  * Lives outside `src/database/migrations/` because TypeORM's migration glob loader instantiates
  * every exported function in `migrations/` as a constructor.
@@ -169,15 +148,13 @@ export async function backfillMessageAltColumns(
       `SELECT "id",
               CASE WHEN "chatIdAlt" IS NULL THEN 1 ELSE 0 END AS "needChat",
               CASE WHEN "authorAlt" IS NULL THEN 1 ELSE 0 END AS "needAuthor",
-              CASE WHEN length("metadata") <= ${FULL_PARSE_MAX_CHARS} THEN "metadata" END AS "whole",
-              CASE WHEN length("metadata") > ${FULL_PARSE_MAX_CHARS}
-                   THEN substr("metadata", length("metadata") - ${TAIL_CHARS - 1}) END AS "tail"
+              CASE WHEN length("metadata") <= ${PAGE_PARSE_MAX_CHARS} THEN "metadata" END AS "small"
        FROM "messages"
        WHERE ${whereParts.join(' AND ')}
        ORDER BY "id" ASC
        LIMIT ${limitPlaceholder}`,
       params,
-    )) as Array<{ id: string; needChat: unknown; needAuthor: unknown; whole: unknown; tail: unknown }>;
+    )) as Array<{ id: string; needChat: unknown; needAuthor: unknown; small: unknown }>;
 
     if (rows.length === 0) break;
 
@@ -185,12 +162,9 @@ export async function backfillMessageAltColumns(
     for (const row of rows) {
       lastId = row.id;
       scanned += 1;
-      const found =
-        typeof row.whole === 'string'
-          ? extractMessageAltFromMetadata(row.whole)
-          : typeof row.tail === 'string'
-            ? extractAltFromTail(row.tail)
-            : { chatIdAlt: null, authorAlt: null };
+      const found = extractMessageAltFromMetadata(
+        typeof row.small === 'string' ? row.small : await readLargeMetadata(executor, isPostgres, row.id),
+      );
       const chatIdAlt = Number(row.needChat) === 1 ? found.chatIdAlt : null;
       const authorAlt = Number(row.needAuthor) === 1 ? found.authorAlt : null;
       if (chatIdAlt === null && authorAlt === null) {

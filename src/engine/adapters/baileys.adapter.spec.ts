@@ -2693,6 +2693,54 @@ describe('BaileysAdapter inbound fan-out', () => {
     }
   });
 
+  it('still delivers buffered live messages when the history callback throws during the flush', async () => {
+    const realEv = realEventBuffer();
+    const baileys = jest.requireMock<{ default: jest.Mock }>('@whiskeysockets/baileys');
+    baileys.default.mockReturnValueOnce({ ...fakeSock, ev: realEv });
+
+    let resolveMessage!: (msg: IncomingMessage) => void;
+    const messageDelivered = new Promise<IncomingMessage>(resolve => {
+      resolveMessage = resolve;
+    });
+    const onHistoryMessages = jest.fn<void, [IncomingMessage[]]>(() => {
+      throw new Error('history sink failed');
+    });
+    const onMessage = jest.fn<void, [IncomingMessage]>(msg => resolveMessage(msg));
+    const adapter = newAdapter();
+    try {
+      await adapter.initialize({ onHistoryMessages, onMessage });
+      realEv.buffer();
+      realEv.emit('messaging-history.set', {
+        chats: [],
+        contacts: [],
+        messages: [
+          {
+            key: { id: 'OLD-DM', remoteJid: '628111000111@s.whatsapp.net', fromMe: false },
+            message: { conversation: 'from history' },
+            messageTimestamp: 1700000001,
+          },
+        ],
+        isLatest: true,
+      });
+      realEv.emit('messages.upsert', {
+        type: 'notify',
+        messages: [
+          {
+            key: { remoteJid: '628111000111@s.whatsapp.net', fromMe: false, id: 'LIVE-DM' },
+            message: { conversation: 'live' },
+            messageTimestamp: Math.floor(Date.now() / 1000),
+          },
+        ],
+      });
+      expect(() => realEv.flush()).not.toThrow();
+      const live = await messageDelivered;
+      expect(onHistoryMessages).toHaveBeenCalledTimes(1);
+      expect(live.body).toBe('live');
+    } finally {
+      realEv.destroy();
+    }
+  });
+
   it('never stores identity mappings from buffered history pairs', async () => {
     const realEv = realEventBuffer();
     const baileys = jest.requireMock<{ default: jest.Mock }>('@whiskeysockets/baileys');
