@@ -15,12 +15,13 @@ interface AltPairEntry {
   alt: string;
 }
 
-interface ResolvedAltPairEntry extends AltPairEntry {
-  primarySpellings: string[];
-  altSpellings: string[];
+interface AltFillTuple {
+  waMessageId: string;
+  storedPrimary: string;
+  altValue: string;
 }
 
-const ALT_FILL_CHUNK = 40;
+const ALT_FILL_TUPLE_CHUNK = 120;
 
 /**
  * Idempotently fills a NULL alternate column (`chatIdAlt` or `authorAlt`) on existing rows for a
@@ -28,9 +29,9 @@ const ALT_FILL_CHUNK = 40;
  *
  * The stored alternate is chosen relative to the **stored** primary column (`chatId` or `author`),
  * not the replay's primary: if stored primary matches one member's own normalized spellings (no
- * directory expansion), the other member is stored. This guarantees the stored alternate is never
- * a self-alternate (LID/LID), never overwrites a non-NULL value, never touches content/other
- * columns, and is race-free even when live delivery wins the `orIgnore()` insert.
+ * directory expansion), the other member is stored. Pair eligibility is encoded once in a `pairs`
+ * CTE relation and joined into the UPDATE, so rows outside their own pair are never physically
+ * touched, non-NULL values are never overwritten, and NULL can never be written.
  */
 async function fillHistoryAltColumn(
   messageRepository: Repository<Message>,
@@ -42,7 +43,15 @@ async function fillHistoryAltColumn(
 ): Promise<void> {
   if (entries.length === 0) return;
 
-  const resolved: ResolvedAltPairEntry[] = [];
+  const tuples: AltFillTuple[] = [];
+  const seen = new Set<string>();
+  const addTuple = (waMessageId: string, storedPrimary: string, altValue: string): void => {
+    const key = `${waMessageId}\0${storedPrimary}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    tuples.push({ waMessageId, storedPrimary, altValue });
+  };
+
   for (const entry of entries) {
     const primarySpellings = await resolveJidCandidates(entry.primary);
     const altSpellings = await resolveJidCandidates(entry.alt);
@@ -51,52 +60,43 @@ async function fillHistoryAltColumn(
     if (primarySpellings.some(s => altSet.has(s))) {
       continue;
     }
-    resolved.push({ ...entry, primarySpellings, altSpellings });
+    for (const storedPrimary of primarySpellings) {
+      addTuple(entry.waMessageId, storedPrimary, entry.alt);
+    }
+    for (const storedPrimary of altSpellings) {
+      addTuple(entry.waMessageId, storedPrimary, entry.primary);
+    }
   }
-  if (resolved.length === 0) return;
+  if (tuples.length === 0) return;
 
   const isPostgres = messageRepository.manager?.connection?.options?.type === 'postgres';
 
-  for (let i = 0; i < resolved.length; i += ALT_FILL_CHUNK) {
+  for (let i = 0; i < tuples.length; i += ALT_FILL_TUPLE_CHUNK) {
     if (!isLive()) break;
-    const batch = resolved.slice(i, i + ALT_FILL_CHUNK);
+    const batch = tuples.slice(i, i + ALT_FILL_TUPLE_CHUNK);
     const params: unknown[] = [];
     const bind = (value: unknown): string => {
       params.push(value);
       return isPostgres ? `$${params.length}` : '?';
     };
 
-    const whenClauses = batch.map(item => {
-      const waIdParam = bind(item.waMessageId);
-      const pIn = item.primarySpellings.map(bind).join(', ');
-      const altParam = bind(item.alt);
-      const aIn = item.altSpellings.map(bind).join(', ');
-      const primaryParam = bind(item.primary);
-      return (
-        `WHEN ${waIdParam} THEN CASE ` +
-        `WHEN "${primaryColumn}" IN (${pIn}) THEN ${altParam} ` +
-        `WHEN "${primaryColumn}" IN (${aIn}) THEN ${primaryParam} ` +
-        `END`
-      );
-    });
-
+    const valueRows = batch.map(
+      item =>
+        `(CAST(${bind(item.waMessageId)} AS text), CAST(${bind(item.storedPrimary)} AS text), CAST(${bind(item.altValue)} AS text))`,
+    );
     const sessionParam = bind(sessionId);
-    // Each row qualifies only through its own pair, so rows whose CASE would yield NULL are never
-    // physically updated (no spurious writes or triggers).
-    const ownPairMatches = batch
-      .map(item => {
-        const waIdParam = bind(item.waMessageId);
-        const spellings = [...new Set([...item.primarySpellings, ...item.altSpellings])].map(bind).join(', ');
-        return `("waMessageId" = ${waIdParam} AND "${primaryColumn}" IN (${spellings}))`;
-      })
-      .join(' OR ');
 
     await messageRepository.query(
-      `UPDATE "messages" ` +
-        `SET "${altColumn}" = CASE "waMessageId" ${whenClauses.join(' ')} END ` +
-        `WHERE "sessionId" = ${sessionParam} ` +
-        `AND "${altColumn}" IS NULL ` +
-        `AND (${ownPairMatches})`,
+      `WITH "pairs"("waMessageId", "storedPrimary", "altValue") AS (` +
+        `VALUES ${valueRows.join(', ')}` +
+        `) ` +
+        `UPDATE "messages" ` +
+        `SET "${altColumn}" = "pairs"."altValue" ` +
+        `FROM "pairs" ` +
+        `WHERE "messages"."sessionId" = ${sessionParam} ` +
+        `AND "messages"."${altColumn}" IS NULL ` +
+        `AND "messages"."waMessageId" = "pairs"."waMessageId" ` +
+        `AND "messages"."${primaryColumn}" = "pairs"."storedPrimary"`,
       params,
     );
   }

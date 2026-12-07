@@ -2,23 +2,22 @@ import { EventEmitter } from 'events';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as qrcode from 'qrcode';
-import type * as EventBufferModule from '@whiskeysockets/baileys/lib/Utils/event-buffer.js';
+import type * as BaileysModule from '@whiskeysockets/baileys';
 import type { ILogger } from '@whiskeysockets/baileys/lib/Utils/logger.js';
 
 /**
- * Baileys rc14's real makeEventBuffer (ESM), loaded through Node's own module loader: it drops
- * lidPnMappings when consolidating buffered messaging-history.set events (lib/Utils/event-buffer.js:544-556).
+ * Baileys rc14's real makeEventBuffer (ESM), loaded through Node's module loader because Jest 30
+ * intercepts both `createRequire` and `process.getBuiltinModule('module').createRequire` to route
+ * through `moduleNameMapper` (which maps `@whiskeysockets/baileys` to the test mock) and blocks
+ * dynamic `import()` without `--experimental-vm-modules`. Passing `module` lets Node resolve the
+ * public `@whiskeysockets/baileys` entry point without a hard-coded `node_modules` path.
  * Baileys does not export the buffered emitter's type name, hence ReturnType.
  */
-function realEventBuffer(): ReturnType<typeof EventBufferModule.makeEventBuffer> {
+function realEventBuffer(): ReturnType<typeof BaileysModule.makeEventBuffer> {
   const nodeModule = process.getBuiltinModule('module') as unknown as {
     _load: (request: string, parent: unknown, isMain: boolean) => unknown;
   };
-  const { makeEventBuffer } = nodeModule._load(
-    path.resolve(__dirname, '../../../node_modules/@whiskeysockets/baileys/lib/Utils/event-buffer.js'),
-    null,
-    false,
-  ) as typeof EventBufferModule;
+  const { makeEventBuffer } = nodeModule._load('@whiskeysockets/baileys', module, false) as typeof BaileysModule;
   const noopLogger: ILogger = {
     level: 'silent',
     trace: jest.fn(),
@@ -2583,7 +2582,11 @@ describe('BaileysAdapter inbound fan-out', () => {
     const baileys = jest.requireMock<{ default: jest.Mock }>('@whiskeysockets/baileys');
     baileys.default.mockReturnValueOnce({ ...fakeSock, ev: realEv });
 
-    const onHistoryMessages = jest.fn<void, [IncomingMessage[]]>();
+    let resolveHistory!: (msgs: IncomingMessage[]) => void;
+    const historyDelivered = new Promise<IncomingMessage[]>(resolve => {
+      resolveHistory = resolve;
+    });
+    const onHistoryMessages = jest.fn<void, [IncomingMessage[]]>(msgs => resolveHistory(msgs));
     const adapter = newAdapter();
     try {
       await adapter.initialize({ onHistoryMessages });
@@ -2618,12 +2621,10 @@ describe('BaileysAdapter inbound fan-out', () => {
       });
       realEv.flush();
 
-      await new Promise(r => setImmediate(r));
-      await new Promise(r => setImmediate(r));
+      const [dm, grp] = await historyDelivered;
 
       expect(onHistoryMessages).toHaveBeenCalledTimes(1);
       // The pairs only resolve the alternates: nothing was stored, so the primary stays as sent.
-      const [dm, grp] = onHistoryMessages.mock.calls[0][0];
       expect(dm.chatId).toBe('999888777666@lid');
       expect(dm.chatIdAlt).toBe('628111000111@c.us');
       expect(grp.author).toBe('555444333222@lid');
@@ -2638,8 +2639,16 @@ describe('BaileysAdapter inbound fan-out', () => {
     const baileys = jest.requireMock<{ default: jest.Mock }>('@whiskeysockets/baileys');
     baileys.default.mockReturnValueOnce({ ...fakeSock, ev: realEv });
 
-    const onHistoryMessages = jest.fn<void, [IncomingMessage[]]>();
-    const onMessage = jest.fn<void, [IncomingMessage]>();
+    let resolveHistory!: (msgs: IncomingMessage[]) => void;
+    const historyDelivered = new Promise<IncomingMessage[]>(resolve => {
+      resolveHistory = resolve;
+    });
+    let resolveMessage!: (msg: IncomingMessage) => void;
+    const messageDelivered = new Promise<IncomingMessage>(resolve => {
+      resolveMessage = resolve;
+    });
+    const onHistoryMessages = jest.fn<void, [IncomingMessage[]]>(msgs => resolveHistory(msgs));
+    const onMessage = jest.fn<void, [IncomingMessage]>(msg => resolveMessage(msg));
     const adapter = newAdapter();
     try {
       await adapter.initialize({ onHistoryMessages, onMessage });
@@ -2660,8 +2669,7 @@ describe('BaileysAdapter inbound fan-out', () => {
       // Not a bufferable event: Baileys delivers it at once, before the history flush.
       realEv.emit('lid-mapping.update', { lid: '999888777666@lid', pn: '628222000222@s.whatsapp.net' });
       realEv.flush();
-      await new Promise(r => setImmediate(r));
-      await new Promise(r => setImmediate(r));
+      const [old] = await historyDelivered;
 
       realEv.emit('messages.upsert', {
         type: 'notify',
@@ -2673,12 +2681,11 @@ describe('BaileysAdapter inbound fan-out', () => {
           },
         ],
       });
-      await new Promise(r => setImmediate(r));
+      const live = await messageDelivered;
 
       expect(onMessage).toHaveBeenCalledTimes(1);
-      expect(onMessage.mock.calls[0][0].chatId).toBe('628222000222@c.us');
+      expect(live.chatId).toBe('628222000222@c.us');
       // The backfill follows the current mapping and does not pair it with the stale number.
-      const [old] = onHistoryMessages.mock.calls[0][0];
       expect(old.chatId).toBe('628222000222@c.us');
       expect(old.chatIdAlt).toBeUndefined();
     } finally {
@@ -2691,8 +2698,16 @@ describe('BaileysAdapter inbound fan-out', () => {
     const baileys = jest.requireMock<{ default: jest.Mock }>('@whiskeysockets/baileys');
     baileys.default.mockReturnValueOnce({ ...fakeSock, ev: realEv });
 
-    const onHistoryMessages = jest.fn<void, [IncomingMessage[]]>();
-    const onMessage = jest.fn<void, [IncomingMessage]>();
+    let resolveHistory!: (msgs: IncomingMessage[]) => void;
+    const historyDelivered = new Promise<IncomingMessage[]>(resolve => {
+      resolveHistory = resolve;
+    });
+    let resolveMessage!: (msg: IncomingMessage) => void;
+    const messageDelivered = new Promise<IncomingMessage>(resolve => {
+      resolveMessage = resolve;
+    });
+    const onHistoryMessages = jest.fn<void, [IncomingMessage[]]>(msgs => resolveHistory(msgs));
+    const onMessage = jest.fn<void, [IncomingMessage]>(msg => resolveMessage(msg));
     const adapter = newAdapter();
     try {
       await adapter.initialize({ onHistoryMessages, onMessage });
@@ -2718,8 +2733,7 @@ describe('BaileysAdapter inbound fan-out', () => {
         });
       }
       realEv.flush();
-      await new Promise(r => setImmediate(r));
-      await new Promise(r => setImmediate(r));
+      await historyDelivered;
 
       realEv.emit('messages.upsert', {
         type: 'notify',
@@ -2731,9 +2745,9 @@ describe('BaileysAdapter inbound fan-out', () => {
           },
         ],
       });
-      await new Promise(r => setImmediate(r));
+      const live = await messageDelivered;
 
-      expect(onMessage.mock.calls[0][0].chatId).toBe('628333000333@c.us');
+      expect(live.chatId).toBe('628333000333@c.us');
       const backfilled = onHistoryMessages.mock.calls.flatMap(c => c[0]);
       expect(backfilled.map(m => m.id).sort()).toEqual(['CHUNK-1', 'CHUNK-2']);
       for (const m of backfilled) {

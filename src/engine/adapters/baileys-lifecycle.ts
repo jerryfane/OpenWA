@@ -533,7 +533,7 @@ export class BaileysLifecycle {
       // Buffered pairs are lookup-only (see above): only the set's own pairs are stored.
       this.host.addLidMappings(history.lidPnMappings ?? []);
       const lidPnMappings = [...bufferedLidPnMappings.splice(0), ...(history.lidPnMappings ?? [])];
-      void this.host.captureHistoryMessages(history.messages ?? [], lidPnMappings);
+      this.host.captureHistoryMessages(b, history.messages ?? [], lidPnMappings);
       this.host.logger.debug('History sync received', {
         action: 'baileys_history_set',
         sessionId: this.host.config.sessionId,

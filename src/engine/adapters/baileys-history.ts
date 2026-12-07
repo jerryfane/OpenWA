@@ -17,6 +17,9 @@ import { isIndividualWid, parseWaId, toNeutralJid } from '../identity/wa-id';
 import { BAILEYS_QUERY_BUDGET_MS, withQueryDeadline } from './baileys-query-deadline';
 import { type createLogger } from '../../common/services/logger.service';
 
+/** Narrow subset of `@whiskeysockets/baileys` needed to map history messages synchronously. */
+export type BaileysHistoryLib = Pick<typeof BaileysLib, 'normalizeMessageContent' | 'getContentType'>;
+
 /**
  * History-sync machinery extracted from BaileysAdapter: the bulk `messaging-history.set`
  * capture and the post-connect name hydration. The adapter's lifecycle calls these methods
@@ -98,24 +101,23 @@ export class BaileysHistory {
 
   /**
    * Persist the bulk history Baileys pushes on connect (`messaging-history.set`) - the only
-   * pre-connection history source. Maps each message media-free and hands the batch to the dispatch-free
-   * `onHistoryMessages` callback, harvesting `pushName` into contacts on the way (history `contacts`
-   * carry no names) and seeding each chat's last-message preview.
+   * pre-connection history source. Maps each message media-free synchronously in one pass using the
+   * Baileys module already loaded by `connectInner` (so every mapped field — including product
+   * owners — reads the same session-store state without a separate JID snapshot), and hands the
+   * batch to the dispatch-free `onHistoryMessages` callback, harvesting `pushName` into contacts
+   * on the way (history `contacts` carry no names) and seeding each chat's last-message preview.
    */
-  async captureHistoryMessages(
+  captureHistoryMessages(
+    b: BaileysHistoryLib,
     messages: WAMessage[],
     lidPnMappings: { lid?: string; pn?: string }[] = [],
-  ): Promise<void> {
+  ): void {
     if (!messages.length) {
       return;
     }
-    // Snapshot both the alternate lookup, primary JID resolutions, and self identity BEFORE
-    // awaiting loadLib(), so an overlapping later history chunk that rebinds a LID in the mutable
-    // session store cannot split primary vs alternate IDs for messages in this batch.
     const lookupAlt = buildSyncAltLookup(lidPnMappings);
     const selfIds = this.host.selfIdentity();
-    const normalizeJid = this.snapshotNormalizer(messages, selfIds.jid);
-    const b = await this.host.loadLib();
+    const normalizeJid = (jid: string): string => this.host.toNeutralJid(jid);
     const nameUpdates: { id: string; notify: string }[] = [];
     const mapped: IncomingMessage[] = [];
     for (const msg of messages) {
@@ -139,25 +141,6 @@ export class BaileysHistory {
     if (mapped.length) {
       this.host.getOnHistoryMessages()?.(mapped);
     }
-  }
-
-  private snapshotNormalizer(messages: WAMessage[], selfJid: string): (jid: string) => string {
-    const resolved = new Map<string, string>();
-    const capture = (jid: string | null | undefined): void => {
-      if (jid && !resolved.has(jid)) {
-        resolved.set(jid, this.host.toNeutralJid(jid));
-      }
-    };
-    capture(selfJid);
-    for (const msg of messages) {
-      const remoteJid = msg.key?.remoteJid;
-      if (!remoteJid) {
-        continue;
-      }
-      capture(baileysChatJid(remoteJid, msg.key.participant, msg.key.fromMe === true));
-      capture(msg.key.participant);
-    }
-    return jid => resolved.get(jid) ?? this.host.toNeutralJid(jid);
   }
 
   /**
@@ -267,7 +250,7 @@ export class BaileysHistory {
    * chat view.
    */
   private mapHistoryMessage(
-    b: typeof BaileysLib,
+    b: BaileysHistoryLib,
     msg: WAMessage,
     lookupAlt: (jid: string | null | undefined) => string | undefined,
     normalizeJid: (jid: string) => string,
