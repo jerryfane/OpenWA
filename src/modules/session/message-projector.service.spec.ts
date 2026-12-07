@@ -616,6 +616,76 @@ describe('MessageProjector', () => {
       }
     });
 
+    it('updates only rows whose stored primary matches their own replay pair', async () => {
+      const ds = new DataSource({
+        type: 'better-sqlite3',
+        database: ':memory:',
+        entities: [Message],
+        synchronize: true,
+      });
+      await ds.initialize();
+      try {
+        const repo = ds.getRepository(Message);
+        const liveProjector = new MessageProjector(
+          repo,
+          {} as Repository<Session>,
+          engines,
+          eventsGateway as unknown as EventsGateway,
+          webhookService as unknown as WebhookService,
+          { execute: jest.fn().mockResolvedValue(undefined) } as unknown as HookManager,
+          {} as unknown as StatusStoreService,
+          { resolveSenderPhone: jest.fn().mockResolvedValue(null) } as unknown as SessionLidResolver,
+        );
+        const live = (waMessageId: string, chatId: string) =>
+          repo.create({
+            sessionId: 's1',
+            waMessageId,
+            chatId,
+            from: chatId,
+            to: 'me@c.us',
+            body: 'live',
+            direction: MessageDirection.INCOMING,
+          });
+        // OWN-A matches its own pair. OTHER-B's stored primary matches only OWN-A's pair.
+        await repo.save([live('OWN-A', '999888777666@lid'), live('OTHER-B', '628111000111@c.us')]);
+        await ds.query(`CREATE TABLE "alt_updates" ("waMessageId" varchar)`);
+        await ds.query(
+          `CREATE TRIGGER "count_alt_updates" AFTER UPDATE ON "messages" BEGIN INSERT INTO "alt_updates" VALUES (NEW."waMessageId"); END`,
+        );
+
+        await liveProjector.persistHistoryMessages('s1', engine, [
+          historyMessage({
+            id: 'OWN-A',
+            chatId: '628111000111@c.us',
+            chatIdAlt: '999888777666@lid',
+            from: '628111000111@c.us',
+            body: 'replay a',
+            fromMe: false,
+          }),
+          historyMessage({
+            id: 'OTHER-B',
+            chatId: '628555000555@c.us',
+            chatIdAlt: '777666555444@lid',
+            from: '628555000555@c.us',
+            body: 'replay b',
+            fromMe: false,
+          }),
+        ]);
+
+        const updated: Array<{ waMessageId: string }> = await ds.query(`SELECT "waMessageId" FROM "alt_updates"`);
+        expect(updated.map(r => r.waMessageId)).toEqual(['OWN-A']);
+        const stored: Array<{ waMessageId: string; chatIdAlt: string | null }> = await ds.query(
+          `SELECT "waMessageId", "chatIdAlt" FROM "messages" ORDER BY "waMessageId" ASC`,
+        );
+        expect(stored).toEqual([
+          { waMessageId: 'OTHER-B', chatIdAlt: null },
+          { waMessageId: 'OWN-A', chatIdAlt: '628111000111@c.us' },
+        ]);
+      } finally {
+        await ds.destroy();
+      }
+    });
+
     it('fills NULL alternates even when live delivery wins the insert race between dedup SELECT and orIgnore()', async () => {
       const ds = new DataSource({
         type: 'better-sqlite3',

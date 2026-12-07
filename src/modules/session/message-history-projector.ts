@@ -81,17 +81,22 @@ async function fillHistoryAltColumn(
     });
 
     const sessionParam = bind(sessionId);
-    const waIdsIn = batch.map(item => bind(item.waMessageId)).join(', ');
-    const unionSpellings = [...new Set(batch.flatMap(item => [...item.primarySpellings, ...item.altSpellings]))];
-    const primaryIn = unionSpellings.map(bind).join(', ');
+    // Each row qualifies only through its own pair, so rows whose CASE would yield NULL are never
+    // physically updated (no spurious writes or triggers).
+    const ownPairMatches = batch
+      .map(item => {
+        const waIdParam = bind(item.waMessageId);
+        const spellings = [...new Set([...item.primarySpellings, ...item.altSpellings])].map(bind).join(', ');
+        return `("waMessageId" = ${waIdParam} AND "${primaryColumn}" IN (${spellings}))`;
+      })
+      .join(' OR ');
 
     await messageRepository.query(
       `UPDATE "messages" ` +
         `SET "${altColumn}" = CASE "waMessageId" ${whenClauses.join(' ')} END ` +
         `WHERE "sessionId" = ${sessionParam} ` +
-        `AND "waMessageId" IN (${waIdsIn}) ` +
         `AND "${altColumn}" IS NULL ` +
-        `AND "${primaryColumn}" IN (${primaryIn})`,
+        `AND (${ownPairMatches})`,
       params,
     );
   }

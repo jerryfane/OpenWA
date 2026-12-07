@@ -105,7 +105,7 @@ describe('AddMessageAltColumns migration', () => {
     // Exercise keyset pagination across multiple pages with batchSize=2.
     const stats = await backfillMessageAltColumns(runner, 2);
     expect(stats.updated).toBe(4);
-    expect(stats.skipped).toBeGreaterThanOrEqual(2); // m-badjson, m-nonstring, m-keep
+    expect(stats.skipped).toBe(1); // m-nonstring; m-badjson is not object-shaped, m-keep has no NULL alt with a key
 
     const rows = (await runner.query(
       `SELECT "id", "chatIdAlt", "authorAlt" FROM "messages" WHERE "id" IN ('m-nul', 'm-badjson', 'm-keep') ORDER BY "id" ASC`,
@@ -173,5 +173,43 @@ describe('AddMessageAltColumns migration', () => {
       spy.mockRestore();
       await runner.release();
     }
+  });
+
+  it('matches the application extractor on stringify output the database JSON parsers reject or misread', async () => {
+    const runner = ds.createQueryRunner();
+    await runner.query(`DELETE FROM "messages"`);
+    await runner.query(`ALTER TABLE "messages" ADD COLUMN "chatIdAlt" varchar NULL`);
+    await runner.query(`ALTER TABLE "messages" ADD COLUMN "authorAlt" varchar NULL`);
+
+    // A button label cut at a UTF-16 limit keeps a lone high surrogate; JSON.stringify escapes it.
+    const loneSurrogate = `${'a'.repeat(255)}\ud83d`;
+    const metadata: Record<string, string> = {
+      'm-surrogate': JSON.stringify({ buttons: [{ label: loneSurrogate }], chatIdAlt: '628100@c.us' }),
+      'm-nested-values': JSON.stringify({ chatIdAlt: { value: '628200@c.us' }, authorAlt: ['628300@c.us'] }),
+      'm-duplicate-key': JSON.stringify({ quotedMessage: { chatIdAlt: '628400@c.us' }, chatIdAlt: '628500@c.us' }),
+      'm-object-malformed': '{"chatIdAlt":"628600@c.us", broken',
+      'm-escaped-value': JSON.stringify({ chatIdAlt: '628700\u0000@c.us', authorAlt: '628800@c.us' }),
+    };
+    for (const [id, value] of Object.entries(metadata)) {
+      await runner.query(
+        `INSERT INTO "messages" ("id", "sessionId", "chatId", "author", "from", "to", "metadata") VALUES (?, 's1', '1@lid', '2@lid', '1@lid', 'me@c.us', ?)`,
+        [id, value],
+      );
+    }
+
+    await backfillMessageAltColumns(runner, 2);
+
+    const rows = (await runner.query(
+      `SELECT "id", "chatIdAlt", "authorAlt" FROM "messages" ORDER BY "id" ASC`,
+    )) as Array<{ id: string; chatIdAlt: string | null; authorAlt: string | null }>;
+    expect(rows).toEqual([
+      { id: 'm-duplicate-key', chatIdAlt: null, authorAlt: null },
+      { id: 'm-escaped-value', chatIdAlt: null, authorAlt: '628800@c.us' },
+      { id: 'm-nested-values', chatIdAlt: null, authorAlt: null },
+      // Malformed object-shaped text cannot abort the upgrade; its literal key/value is taken.
+      { id: 'm-object-malformed', chatIdAlt: '628600@c.us', authorAlt: null },
+      { id: 'm-surrogate', chatIdAlt: '628100@c.us', authorAlt: null },
+    ]);
+    await runner.release();
   });
 });
