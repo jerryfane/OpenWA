@@ -1,6 +1,6 @@
 import { DeliveryStatus, IncomingMessage, MessageType } from '../interfaces/whatsapp-engine.interface';
 import { chatKind, isIndividualWid, parseWaId, toNeutralJid } from '../identity/wa-id';
-import { type ForwardingMetadata, normalizeForwardingMetadata } from '../forwarding-metadata';
+import { normalizeForwardingMetadata } from '../forwarding-metadata';
 
 /**
  * Content types that change or annotate another message and carry nothing of their own: a poll vote,
@@ -917,16 +917,6 @@ function findContentContextInfo(
   return undefined;
 }
 
-/**
- * Extract normalized forwarding metadata from normalized Baileys content.
- */
-export function extractBaileysForwarding(
-  content: BaileysContextContent,
-  contextInfo: BaileysContextCarrier['contextInfo'] | undefined = findContentContextInfo(content),
-): ForwardingMetadata {
-  return normalizeForwardingMetadata(contextInfo);
-}
-
 function extractBaileysQuotedMessage(
   contextInfo: BaileysContextCarrier['contextInfo'] | undefined,
   selfIds?: BaileysSelfIds,
@@ -957,7 +947,7 @@ export function extractBaileysHistoryContext(
   contentType?: string,
 ): Pick<BaileysMessageContext, 'quotedMessage' | 'isForwarded' | 'forwardingScore'> {
   const contextInfo = findContentContextInfo(content, contentType);
-  const forwarding = extractBaileysForwarding(content, contextInfo);
+  const forwarding = normalizeForwardingMetadata(contextInfo);
   const quotedMessage = extractBaileysQuotedMessage(contextInfo, selfIds);
   return {
     ...forwarding,
@@ -981,7 +971,7 @@ export function extractBaileysContext(
   // surface it so the store/viewer can render the story the way it was posted.
   const extText = content.extendedTextMessage;
   const contextInfo = findContentContextInfo(content, contentType);
-  const forwarding = extractBaileysForwarding(content, contextInfo);
+  const forwarding = normalizeForwardingMetadata(contextInfo);
   // WhatsApp stamps the timer on every message in a disappearing chat, a product, poll, contact card, live
   // location, order or event included, so any content node answers when the carriers above have none.
   const expiration =

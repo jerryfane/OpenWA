@@ -16,30 +16,6 @@ export function normalizeAltString(value: unknown): string | null {
   return value;
 }
 
-/** Literal key spellings written by `JSON.stringify` (no whitespace). Both are 12 characters. */
-const ALT_KEYS = { chatIdAlt: '"chatIdAlt":', authorAlt: '"authorAlt":' } as const;
-/** Characters fetched after the key: generous for any JID, bounded regardless of metadata size. */
-const ALT_SNIPPET_LENGTH = 320;
-// A JSON string literal as `JSON.stringify` writes it; raw control characters are invalid in JSON.
-// eslint-disable-next-line no-control-regex
-const JSON_STRING_LITERAL = /^"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"/;
-
-/**
- * Parses the alternate out of a bounded snippet that starts at the key (`"chatIdAlt":"…"`), using
- * `JSON.parse` on the string literal only. Anything else (non-string value, literal cut off by the
- * snippet bound, invalid escape) resolves to `null`.
- */
-function parseAltSnippet(snippet: unknown, key: string): string | null {
-  if (typeof snippet !== 'string' || !snippet.startsWith(key)) return null;
-  const literal = JSON_STRING_LITERAL.exec(snippet.slice(key.length))?.[0];
-  if (!literal) return null;
-  try {
-    return normalizeAltString(JSON.parse(literal));
-  } catch {
-    return null;
-  }
-}
-
 /**
  * Extracts `chatIdAlt` / `authorAlt` from a message row's `metadata` using the same `JSON.parse`
  * (`simple-json`) semantics as the application. Accepts either serialized JSON text or an already
@@ -106,21 +82,38 @@ async function applyAltUpdateChunk(
   await executor.query(`UPDATE "messages" SET ${setClauses.join(', ')} WHERE "id" IN (${idPlaceholders})`, params);
 }
 
+/** One large row's metadata, read on its own so a page never holds more than one of them. */
+async function readLargeMetadata(
+  executor: QueryRunner | DataSource,
+  isPostgres: boolean,
+  id: string,
+): Promise<unknown> {
+  const rows = (await executor.query(`SELECT "metadata" FROM "messages" WHERE "id" = ${isPostgres ? '$1' : '?'}`, [
+    id,
+  ])) as Array<{ metadata: unknown }>;
+  return rows[0]?.metadata ?? null;
+}
+
+/**
+ * Rows up to this many characters arrive with the page and are parsed there, so a page holds at
+ * most `batchSize * PAGE_PARSE_MAX_CHARS`. Larger rows (inline media) are read and parsed one at a
+ * time, so memory never exceeds one such row: the same row the application already loads and
+ * parses whole whenever it lists messages.
+ */
+const PAGE_PARSE_MAX_CHARS = 262_144;
+
 /**
  * Idempotently backfills `messages.chatIdAlt` and `messages.authorAlt` from `messages.metadata`
- * with bounded memory, without ever parsing a whole metadata document in the database or in Node.
+ * without database JSON parsing and with bounded memory.
  *
- * Why text extraction instead of `json_extract` / `::json`: the database JSON parsers do not share
- * the application's `JSON.parse` semantics (PostgreSQL rejects `\u0000` and lone-surrogate escapes
- * that `JSON.stringify` legitimately writes, e.g. an emoji split at a button-label limit; SQLite
- * returns arrays/objects as text). One unrelated field must never abort the upgrade.
+ * Why no `json_extract` / `::json`: the database JSON parsers do not share the application's
+ * `JSON.parse` semantics (PostgreSQL rejects `\u0000` and lone-surrogate escapes that
+ * `JSON.stringify` legitimately writes; SQLite returns arrays/objects as text). One unrelated field
+ * must never abort the upgrade. Every row is read with `extractMessageAltFromMetadata`: the same
+ * top-level semantics as restore, whatever the key order (later writers append e.g. `reactions`).
  *
- * Per row, SQL returns only a short snippet starting at the literal key `"chatIdAlt":` /
- * `"authorAlt":` plus how often that key occurs. Inside a JSON string every `"` is escaped, so an
- * unescaped `"chatIdAlt":` is always an object key. The application writes each key once, at the
- * top level (`buildMessageMetadata`); a row where the key occurs more than once is ambiguous and
- * skipped. Only rows whose alternate is NULL and whose metadata contains the key qualify, so
- * enriched or keyless rows are not rescanned on later boots.
+ * Only rows whose alternate is NULL and whose metadata mentions that key qualify, so enriched or
+ * keyless rows are not rescanned on later boots.
  *
  * Lives outside `src/database/migrations/` because TypeORM's migration glob loader instantiates
  * every exported function in `migrations/` as a constructor.
@@ -132,30 +125,17 @@ export async function backfillMessageAltColumns(
   const dbType = 'dataSource' in executor ? executor.dataSource.options.type : executor.options.type;
   const isPostgres = dbType === 'postgres';
   const safeBatchSize = Math.max(1, Math.trunc(batchSize));
-  const position = isPostgres ? 'strpos' : 'instr';
 
   let scanned = 0;
   let updated = 0;
   let skipped = 0;
   let lastId: string | null = null;
 
-  const snippetColumns = (column: keyof typeof ALT_KEYS): string => {
-    const key = `'${ALT_KEYS[column]}'`;
-    return `CASE WHEN "${column}" IS NULL
-         THEN substr("metadata", ${position}("metadata", ${key}), ${ALT_SNIPPET_LENGTH}) END AS "${column}Snippet",
-       CASE WHEN "${column}" IS NULL
-         THEN (length("metadata") - length(replace("metadata", ${key}, ''))) / ${ALT_KEYS[column].length} END AS "${column}KeyCount"`;
-  };
-  const extractColumns = `${snippetColumns('chatIdAlt')}, ${snippetColumns('authorAlt')}`;
-  const fromRow = (snippet: unknown, keyCount: unknown, column: keyof typeof ALT_KEYS): string | null =>
-    Number(keyCount) === 1 ? parseAltSnippet(snippet, ALT_KEYS[column]) : null;
-
   for (;;) {
     const params: unknown[] = [];
     const whereParts = [
-      // `JSON.stringify` of an object always starts with `{`; anything else is not app metadata.
-      `"metadata" LIKE '{%'`,
-      `(("chatIdAlt" IS NULL AND "metadata" LIKE '%"chatIdAlt":%') OR ("authorAlt" IS NULL AND "metadata" LIKE '%"authorAlt":%'))`,
+      `"metadata" IS NOT NULL`,
+      `(("chatIdAlt" IS NULL AND "metadata" LIKE '%"chatIdAlt"%') OR ("authorAlt" IS NULL AND "metadata" LIKE '%"authorAlt"%'))`,
     ];
     if (lastId !== null) {
       params.push(lastId);
@@ -165,19 +145,16 @@ export async function backfillMessageAltColumns(
     const limitPlaceholder = isPostgres ? `$${params.length}` : '?';
 
     const rows = (await executor.query(
-      `SELECT "id", "chatIdAlt", "authorAlt", ${extractColumns}
+      `SELECT "id",
+              CASE WHEN "chatIdAlt" IS NULL THEN 1 ELSE 0 END AS "needChat",
+              CASE WHEN "authorAlt" IS NULL THEN 1 ELSE 0 END AS "needAuthor",
+              CASE WHEN length("metadata") <= ${PAGE_PARSE_MAX_CHARS} THEN "metadata" END AS "small"
        FROM "messages"
        WHERE ${whereParts.join(' AND ')}
        ORDER BY "id" ASC
        LIMIT ${limitPlaceholder}`,
       params,
-    )) as Array<{
-      id: string;
-      chatIdAltSnippet: unknown;
-      chatIdAltKeyCount: unknown;
-      authorAltSnippet: unknown;
-      authorAltKeyCount: unknown;
-    }>;
+    )) as Array<{ id: string; needChat: unknown; needAuthor: unknown; small: unknown }>;
 
     if (rows.length === 0) break;
 
@@ -185,8 +162,11 @@ export async function backfillMessageAltColumns(
     for (const row of rows) {
       lastId = row.id;
       scanned += 1;
-      const chatIdAlt = fromRow(row.chatIdAltSnippet, row.chatIdAltKeyCount, 'chatIdAlt');
-      const authorAlt = fromRow(row.authorAltSnippet, row.authorAltKeyCount, 'authorAlt');
+      const found = extractMessageAltFromMetadata(
+        typeof row.small === 'string' ? row.small : await readLargeMetadata(executor, isPostgres, row.id),
+      );
+      const chatIdAlt = Number(row.needChat) === 1 ? found.chatIdAlt : null;
+      const authorAlt = Number(row.needAuthor) === 1 ? found.authorAlt : null;
       if (chatIdAlt === null && authorAlt === null) {
         skipped += 1;
         continue;

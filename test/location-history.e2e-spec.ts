@@ -18,9 +18,9 @@ import type { IWhatsAppEngine, IncomingMessage } from '../src/engine/interfaces/
 import { EventEmitter } from 'node:events';
 import type { Client } from 'whatsapp-web.js';
 import { ConfigService } from '@nestjs/config';
-import { LoggerService } from '../src/common/services/logger.service';
+import { createLogger, LoggerService } from '../src/common/services/logger.service';
 import { Message } from '../src/modules/message/entities/message.entity';
-import { BaileysHistory, BaileysHistoryHost } from '../src/engine/adapters/baileys-history';
+import { BaileysHistory, BaileysHistoryHost, BaileysHistoryLib } from '../src/engine/adapters/baileys-history';
 import { registerWwebjsMessageEvents } from '../src/engine/adapters/wwebjs-message-events';
 import type { WwebjsEngineHost } from '../src/engine/adapters/wwebjs-host';
 import { persistHistoryMessages } from '../src/modules/session/message-history-projector';
@@ -117,14 +117,20 @@ describe('Location history (e2e)', () => {
     const { session, key } = await fixture('location-backfill');
     const logger = await app.resolve(LoggerService);
     let persisted: Promise<void> | undefined;
-    // `satisfies` makes the compiler reject a key the host contract no longer has.
+    const baileysLib = {
+      normalizeMessageContent: (content: unknown) => content,
+      getContentType: () => 'locationMessage',
+    } as unknown as BaileysHistoryLib;
     const host = {
-      loadLib: () =>
-        Promise.resolve({
-          normalizeMessageContent: (content: unknown) => content,
-          getContentType: () => 'locationMessage',
-        }),
+      getSocket: () => {
+        throw new Error('getSocket should not be called by captureHistoryMessages');
+      },
+      logger: createLogger('LocationHistoryE2e'),
+      loadLib: () => Promise.resolve(baileysLib as unknown as Awaited<ReturnType<BaileysHistoryHost['loadLib']>>),
       recordMessage: jest.fn(),
+      upsertContacts: jest.fn(),
+      upsertChats: jest.fn(),
+      contactCount: () => 0,
       toNeutralJid: (jid: string) => jid.replace('@s.whatsapp.net', '@c.us'),
       selfIdentity: () => ({ jid: '15550000002@c.us' }),
       extractEphemeralDuration: () => undefined,
@@ -138,8 +144,8 @@ describe('Location history (e2e)', () => {
           () => true,
         );
       },
-    } satisfies Partial<Record<keyof BaileysHistoryHost, unknown>>;
-    await new BaileysHistory(host as unknown as BaileysHistoryHost).captureHistoryMessages([
+    } satisfies BaileysHistoryHost;
+    new BaileysHistory(host).captureHistoryMessages(baileysLib, [
       {
         key: { id: 'HISTORY-LOCATION', remoteJid: '15550000001@s.whatsapp.net', fromMe: false },
         messageTimestamp: Math.floor(Date.now() / 1000),

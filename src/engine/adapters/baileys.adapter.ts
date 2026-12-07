@@ -208,7 +208,8 @@ export class BaileysAdapter implements IWhatsAppEngine {
       handleCallEvents: calls => this.events.handleCallEvents(calls),
       handlePresenceUpdate: update => this.events.handlePresenceUpdate(update),
       fenceStoredWrites: () => this.events.fenceStoredWrites(),
-      captureHistoryMessages: (messages, lidPnMappings) => this.history.captureHistoryMessages(messages, lidPnMappings),
+      captureHistoryMessages: (lib, messages, lidPnMappings) =>
+        this.history.captureHistoryMessages(lib, messages, lidPnMappings),
       hydrateNames: () => this.history.hydrateNames(),
       restoreAddressbookSnapshot: () => this.history.restoreAddressbookSnapshot(),
       getOnQRCode: () => this.callbacks.onQRCode,
